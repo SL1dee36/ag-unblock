@@ -23,9 +23,7 @@
 
 ## Команды
 
-Запуск без аргументов (`python3 ag-unblock.py` / `python ag-unblock-win.py`) открывает встроенный GUI (`tkinter`) с кнопками управления и ссылкой на чат поддержки.
-
-Чат поддержки (Telegram): https://t.me/+_jsj3pvTqwc4Yzg6
+Запуск без аргументов (`python3 ag-unblock.py` / `python ag-unblock-win.py`) открывает встроенный GUI (`tkinter` на Linux / `PySide6` на Windows) с кнопками управления.
 
 ### Linux
 
@@ -51,12 +49,14 @@ python ag-unblock-win.py verify
 ## Что патчится
 
 ### Linux
+
 - `/opt/antigravity-Linux/resources/bin/language_server`
 - `~/.gemini/bin/agy`
 - `~/.local/bin/agy`
 - `/opt/antigravity-ide-Linux/resources/app/out/main.js`
 
 ### Windows 10
+
 - `%USERPROFILE%\.gemini\bin\agy.exe`, `%USERPROFILE%\.local\bin\agy.exe`
 - `language_server*.exe` в `%LOCALAPPDATA%\Programs\Antigravity` / `%ProgramFiles%\Antigravity` / `~/.gemini/antigravity/bin`
 - `resources\app\out\main.js` в каталогах установки Antigravity / Antigravity IDE
