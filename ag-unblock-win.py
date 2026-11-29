@@ -779,11 +779,12 @@ def _set_win_dark_titlebar(hwnd: int, dark: bool) -> None:
 
 def run_gui() -> int:
     try:
-        from PySide6.QtCore import QObject, Qt, QTimer, Signal
-        from PySide6.QtGui import QFont, QGuiApplication
+        from PySide6.QtCore import QByteArray, QObject, Qt, QTimer, Signal
+        from PySide6.QtGui import QAction, QFont, QGuiApplication, QIcon, QPainter, QPixmap
+        from PySide6.QtSvg import QSvgRenderer
         from PySide6.QtWidgets import (
-            QApplication, QCheckBox, QFileDialog, QHBoxLayout,
-            QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+            QApplication, QCheckBox, QFileDialog, QHBoxLayout, QMenu,
+            QPlainTextEdit, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
         )
     except Exception:
         print("PySide6 не найден — используйте CLI-команды.")
@@ -791,6 +792,26 @@ def run_gui() -> int:
         return 2
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
+
+    def _make_svg_icon(color: str) -> QIcon:
+        svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+            f'fill="none" stroke="{color}" stroke-width="2" '
+            f'stroke-linecap="round" stroke-linejoin="round">'
+            f'<rect x="4" y="11" width="16" height="10" rx="2"/>'
+            f'<path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>'
+            f'</svg>'
+        ).encode("utf-8")
+        renderer = QSvgRenderer(QByteArray(svg))
+        icon = QIcon()
+        for sz in (16, 24, 32, 48, 64):
+            pm = QPixmap(sz, sz)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            renderer.render(p)
+            p.end()
+            icon.addPixmap(pm)
+        return icon
 
     class _ThreadLocalStream:
         def __init__(self, fallback):
@@ -821,7 +842,20 @@ def run_gui() -> int:
     class _TaskBridge(QObject):
         finished = Signal(str)
 
-    win = QWidget()
+    force_quit = False
+    has_tray = QSystemTrayIcon.isSystemTrayAvailable()
+    if has_tray:
+        app.setQuitOnLastWindowClosed(False)
+
+    class _MainWindow(QWidget):
+        def closeEvent(self, event) -> None:
+            if not force_quit and has_tray:
+                event.ignore()
+                self.hide()
+                return
+            event.accept()
+
+    win = _MainWindow()
     win.setWindowTitle("ag-unblock")
     win.resize(620, 390)
     win.setMinimumSize(500, 300)
@@ -846,10 +880,18 @@ def run_gui() -> int:
     bridge = _TaskBridge()
     closing = False
 
+    tray = QSystemTrayIcon(win)
+    tray.setToolTip("ag-unblock")
+    tray_menu = QMenu()
+
     def apply_theme() -> None:
         scheme = QGuiApplication.styleHints().colorScheme()
         is_dark = scheme == Qt.ColorScheme.Dark
         _set_win_dark_titlebar(int(win.winId()), is_dark)
+
+        icon = _make_svg_icon("#ffffff" if is_dark else "#000000")
+        win.setWindowIcon(icon)
+        tray.setIcon(icon)
 
         if is_dark:
             bg = "#1e1e1e"
@@ -865,6 +907,21 @@ def run_gui() -> int:
             btn_hover = "#e6e6e6"
             border = "#cccccc"
             text = "#000000"
+
+        tray_menu.setStyleSheet(f"""
+            QMenu {{
+                background-color: {bg};
+                color: {text};
+                border: 1px solid {border};
+            }}
+            QMenu::item {{
+                padding: 5px 16px;
+                color: {text};
+            }}
+            QMenu::item:selected {{
+                background-color: {btn_hover};
+            }}
+        """)
 
         win.setStyleSheet(f"""
             QWidget {{
@@ -966,14 +1023,57 @@ def run_gui() -> int:
     bar_layout.addStretch(1)
     bar_layout.addWidget(skip_node_cb)
 
+    def show_window() -> None:
+        win.showNormal()
+        win.activateWindow()
+        win.raise_()
+
+    def quit_app() -> None:
+        nonlocal force_quit, closing
+        force_quit = True
+        closing = True
+        tray.hide()
+        app.quit()
+
+    act_open = QAction("Открыть", tray_menu)
+    act_open.triggered.connect(show_window)
+    act_status = QAction("Статус", tray_menu)
+    act_status.triggered.connect(lambda: run_task(cmd_status))
+    act_apply = QAction("Применить", tray_menu)
+    act_apply.triggered.connect(lambda: run_task(lambda: cmd_apply(skip_node=skip_node_cb.isChecked())))
+    act_quit = QAction("Выход", tray_menu)
+    act_quit.triggered.connect(quit_app)
+
+    tray_menu.addAction(act_open)
+    tray_menu.addAction(act_status)
+    tray_menu.addAction(act_apply)
+    tray_menu.addSeparator()
+    tray_menu.addAction(act_quit)
+    tray.setContextMenu(tray_menu)
+
+    def on_tray_activated(reason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            if win.isVisible():
+                win.hide()
+            else:
+                show_window()
+
+    tray.activated.connect(on_tray_activated)
+
     def on_about_to_quit() -> None:
         nonlocal closing
         closing = True
+        tray.hide()
 
     app.aboutToQuit.connect(on_about_to_quit)
     QGuiApplication.styleHints().colorSchemeChanged.connect(lambda _s: apply_theme())
 
     apply_theme()
+    if has_tray:
+        tray.show()
     win.show()
 
     orig_stdout, orig_stderr = sys.stdout, sys.stderr
