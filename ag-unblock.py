@@ -27,10 +27,10 @@ ag-unblock — обход региональных ограничений Antigr
 поднимается, сертификаты не ставятся.
 
 Команды:
-  status   - что пропатчено, что нет, и что с сетью
-  apply    - наложить патчи (с бэкапами)
-  revert              - откатить всё
-  verify              - сетевая проверка: DNS-подмена + TLS + ответ сервера
+  status [--no-dns]   - что пропатчено, что нет, и что с сетью
+  apply               - наложить патчи (с бэкапами)
+  revert [--target X] - откатить всё или выборочно цели, совпадающие с X
+  verify [--no-dns]   - сетевая проверка: DNS-подмена + TLS + ответ сервера
   dns / dns-rotate    - ротация бесплатных и добавленных DNS-узлов для поиска лучшего
   add-dns <резолвер>  - добавить DNS-резолвер (DoH URL https://... или IP[:порт])
 """
@@ -52,7 +52,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # --- патч клиентского гейта ------------------------------------------------
@@ -951,6 +951,7 @@ def probe_dns_resolver(
 def rotate_dns_resolvers(
     extra_resolvers: list[str] | None = None,
     host: str = "daily-cloudcode-pa.googleapis.com",
+    on_item=None,
 ) -> list[dict]:
     global _ROTATION_OFFSET
     resolvers = all_dns_resolvers(extra_resolvers)
@@ -960,15 +961,22 @@ def rotate_dns_resolvers(
         shift = _ROTATION_OFFSET % len(resolvers)
         _ROTATION_OFFSET += 1
     rotated = resolvers[shift:] + resolvers[:shift]
-    with ThreadPoolExecutor(max_workers=min(8, len(rotated))) as pool:
-        results = list(pool.map(lambda item: probe_dns_resolver(item[0], item[1], host), rotated))
+    total = len(rotated)
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=min(8, total)) as pool:
+        futs = [pool.submit(probe_dns_resolver, lbl, tgt, host) for lbl, tgt in rotated]
+        for idx, fut in enumerate(as_completed(futs), 1):
+            res = fut.result()
+            results.append(res)
+            if on_item is not None:
+                on_item(res, idx, total)
     results.sort(key=lambda r: (not r["ok"], r["total_ms"], r["dns_ms"]))
     return results
 
 
 # --- команды ---------------------------------------------------------------
 
-def cmd_status(extra_paths: list[Path] | None = None) -> int:
+def cmd_status(extra_paths: list[Path] | None = None, no_dns: bool = False) -> int:
     bins, jss = collect_targets(extra_paths)
     print("=== Клиентский гейт: патч ineligible -> inexigible ===")
     for p in bins:
@@ -993,6 +1001,10 @@ def cmd_status(extra_paths: list[Path] | None = None) -> int:
         # (обработчик переписан) и есть маркер MARKER.
         patched = _is_js_patched(d)
         print(f"  {p}\n      -> {'ПРОПАТЧЕН' if patched else 'НЕ ПРОПАТЧЕН'}")
+
+    if no_dns:
+        print("\n=== Сеть: пропущено (режим без DNS) ===")
+        return 0
 
     print("\n=== Сеть: DNS-подмена gate-хостов (ничего не меняем) ===")
     for h in GATE_HOSTS + [AUTH_HOST]:
@@ -1023,8 +1035,46 @@ def cmd_apply(extra_paths: list[Path] | None = None) -> int:
     return 0 if ok else 1
 
 
-def cmd_revert(extra_paths: list[Path] | None = None) -> int:
+def _matches_target(p: Path, filters: list[str]) -> bool:
+    candidates = {str(p).lower(), p.name.lower()}
+    try:
+        candidates.add(str(p.resolve()).lower())
+    except OSError:
+        pass
+    for raw in filters:
+        f = raw.strip().strip('"').strip("'").lower()
+        if not f:
+            continue
+        if any(f == c or f in c for c in candidates):
+            return True
+    return False
+
+
+def list_revert_targets(extra_paths: list[Path] | None = None) -> list[tuple[str, Path, bool, bool]]:
     bins, jss = collect_targets(extra_paths)
+    items: list[tuple[str, Path, bool, bool]] = []
+    for p in bins:
+        if p.exists() or backup_path(p).is_file():
+            patched = False
+            if p.is_file():
+                d = p.read_bytes()
+                patched = bool(d.count(NEW) and not d.count(OLD))
+            items.append(("bin", p, patched, backup_path(p).is_file()))
+    for p in jss:
+        if p.exists() or backup_path(p).is_file():
+            patched = _is_js_patched(p.read_bytes()) if p.is_file() else False
+            items.append(("js", p, patched, backup_path(p).is_file()))
+    return items
+
+
+def cmd_revert(extra_paths: list[Path] | None = None, targets: list[str] | None = None) -> int:
+    bins, jss = collect_targets(extra_paths)
+    if targets:
+        bins = [p for p in bins if _matches_target(p, targets)]
+        jss = [p for p in jss if _matches_target(p, targets)]
+        if not bins and not jss:
+            print(f"Цели для отката не найдены: {', '.join(targets)}")
+            return 1
     ok = True
     for p in bins:
         res = revert_binary(p)
@@ -1039,48 +1089,56 @@ def cmd_revert(extra_paths: list[Path] | None = None) -> int:
     return 0 if ok else 1
 
 
-def cmd_verify() -> int:
+def cmd_verify(no_dns: bool = False, on_progress=None) -> int:
     ok = True
     daily_ip = ""
-    print("=== DNS-подмена + TLS ===")
-    for h in GATE_HOSTS + [AUTH_HOST]:
-        ips = resolve(h)
-        ips6 = resolve(h, socket.AF_INET6)
-        if not ips and not ips6:
-            print(f"  {h}: НЕ РАЗРЕШАЕТСЯ")
-            ok = False
-            continue
-        if ips6:
-            print(f"  {h} (IPv6 AAAA): {', '.join(ips6)}")
-            if any(ip6 == "::1" or ip6.startswith("::ffff:127.") for ip6 in ips6):
-                print("      ВНИМАНИЕ: локальный IPv6 редирект (::1)")
+    if not no_dns:
+        print("=== DNS-подмена + TLS ===")
+        hosts = GATE_HOSTS + [AUTH_HOST]
+        for idx, h in enumerate(hosts, 1):
+            if on_progress:
+                on_progress(f"Проверка DNS + TLS ({idx}/{len(hosts)})...")
+            ips = resolve(h)
+            ips6 = resolve(h, socket.AF_INET6)
+            if not ips and not ips6:
+                print(f"  {h}: НЕ РАЗРЕШАЕТСЯ")
                 ok = False
-        if not ips:
-            ip6 = ips6[0]
-            info6 = cert_info(h, ip6)
-            print(f"  {h}\n      {ip6}\n      сертификат: {info6}")
-            if "Google" not in info6:
+                continue
+            if ips6:
+                print(f"  {h} (IPv6 AAAA): {', '.join(ips6)}")
+                if any(ip6 == "::1" or ip6.startswith("::ffff:127.") for ip6 in ips6):
+                    print("      ВНИМАНИЕ: локальный IPv6 редирект (::1)")
+                    ok = False
+            if not ips:
+                ip6 = ips6[0]
+                info6 = cert_info(h, ip6)
+                print(f"  {h}\n      {ip6}\n      сертификат: {info6}")
+                if "Google" not in info6:
+                    print("      ВНИМАНИЕ: сертификат не Google")
+                    if "timeout" in info6.lower() or "timed out" in info6.lower() or "10060" in info6:
+                        print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
+                    ok = False
+                continue
+            ip = ips[0]
+            if h == "daily-cloudcode-pa.googleapis.com":
+                daily_ip = ip
+            if ip.startswith("127."):
+                print(f"  {h}\n      {ip}\n      ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)")
+                ok = False
+                continue
+            info = cert_info(h, ip)
+            print(f"  {h}\n      {ip}\n      сертификат: {info}")
+            if "Google" not in info:
                 print("      ВНИМАНИЕ: сертификат не Google")
-                if "timeout" in info6.lower() or "timed out" in info6.lower() or "10060" in info6:
+                if "timeout" in info.lower() or "timed out" in info.lower() or "10060" in info:
                     print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
                 ok = False
-            continue
-        ip = ips[0]
-        if h == "daily-cloudcode-pa.googleapis.com":
-            daily_ip = ip
-        if ip.startswith("127."):
-            print(f"  {h}\n      {ip}\n      ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)")
-            ok = False
-            continue
-        info = cert_info(h, ip)
-        print(f"  {h}\n      {ip}\n      сертификат: {info}")
-        if "Google" not in info:
-            print("      ВНИМАНИЕ: сертификат не Google")
-            if "timeout" in info.lower() or "timed out" in info.lower() or "10060" in info:
-                print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
-            ok = False
+    else:
+        print("=== DNS-подмена: пропущено (режим без DNS) ===")
 
     print("\n=== Внешний IP и геолокация Google ===")
+    if on_progress:
+        on_progress("Проверка внешнего IP и геолокации...")
     cf4 = cf_trace(socket.AF_INET)
     cf6 = cf_trace(socket.AF_INET6)
     loc4 = (cf4 or {}).get("loc", "")
@@ -1097,57 +1155,54 @@ def cmd_verify() -> int:
     g_country = google_geo_country()
     print(f"  Геолокация Google: {g_country if g_country else 'не удалось определить'}")
 
-    if daily_ip and is_direct_google_ip(daily_ip) and loc4.upper() in BLOCKED_COUNTRIES:
+    if not no_dns and daily_ip and is_direct_google_ip(daily_ip) and loc4.upper() in BLOCKED_COUNTRIES:
         print(f"  ВНИМАНИЕ: нет ни VPN, ни DNS-подмены — трафик идёт напрямую из {loc4}")
         ok = False
     if loc4 and loc4.upper() not in BLOCKED_COUNTRIES and loc6.upper() in BLOCKED_COUNTRIES:
         print(f"  ВНИМАНИЕ: утечка IPv6 мимо VPN ({loc6})")
         ok = False
-    if g_country and g_country.upper() in BLOCKED_COUNTRIES and loc4 and loc4.upper() not in BLOCKED_COUNTRIES:
+    if not no_dns and g_country and g_country.upper() in BLOCKED_COUNTRIES and loc4 and loc4.upper() not in BLOCKED_COUNTRIES:
         print(f"  ВНИМАНИЕ: Google считает ваш VPN-сервер российским ({g_country}) — смените сервер/локацию или используйте DNS-подмену")
         ok = False
 
     print("\n=== Ответ сервера (401 = запрос дошёл до Google) ===")
+    if on_progress:
+        on_progress("Проверка ответа gate-сервера...")
     h = "daily-cloudcode-pa.googleapis.com"
-    if daily_ip and not daily_ip.startswith("127."):
-        try:
-            r = subprocess.run(
-                ["curl", "-s", "--max-time", "15",
-                 "--resolve", f"{h}:443:{daily_ip}",
-                 "-X", "POST", f"https://{h}/v1internal:loadCodeAssist",
-                 "-H", "Authorization: Bearer probe",
-                 "-H", "Content-Type: application/json",
-                 "-d", '{"metadata":{"pluginType":"ANTIGRAVITY","ideType":"IDE"}}'],
-                capture_output=True, text=True)
-            print(f"  {h}: {r.stdout[:220]}")
-            if "UNAUTHENTICATED" not in r.stdout and '"code": 401' not in r.stdout:
-                print("      ВНИМАНИЕ: не 401")
-                ok = False
-        except FileNotFoundError:
-            print("  curl не найден — проверка HTTP-ответа пропущена")
-            ok = False
-        except OSError as e:
-            print(f"  {h}: ошибка запуска curl: {e}")
+    probe_target = h if no_dns else daily_ip
+    if probe_target and not probe_target.startswith("127."):
+        resp, ms = probe_gate_timed(h, probe_target)
+        print(f"  {h} ({ms} мс): {resp[:220]}")
+        if "UNAUTHENTICATED" not in resp and '"code": 401' not in resp:
+            print("      ВНИМАНИЕ: не 401")
             ok = False
     print("\nИтог:", "ОК" if ok else "есть проблемы")
     return 0 if ok else 1
 
 
-def cmd_dns_rotate(extra_resolvers: list[str] | None = None) -> int:
+def _format_dns_probe(r: dict) -> str:
+    ip_s = r["ip"] or "—"
+    if r["ok"] or r["gate_ms"]:
+        timing = f"{r['total_ms']} мс (DNS {r['dns_ms']} + Gate {r['gate_ms']})"
+    else:
+        timing = f"DNS {r['dns_ms']} мс"
+    mark = "OK" if r["ok"] else "--"
+    return f"  [{mark}] {r['label']} ({r['target']})\n      IP: {ip_s} | {timing} | {r['status']}"
+
+
+def cmd_dns_rotate(extra_resolvers: list[str] | None = None, on_progress=None) -> int:
     host = GATE_HOSTS[0]
     print(f"=== Ротация DNS-узлов (поиск лучшего для {host}) ===")
-    results = rotate_dns_resolvers(extra_resolvers, host=host)
+
+    def _on_item(res: dict, idx: int, total: int) -> None:
+        if on_progress:
+            on_progress(f"Подбор DNS ({idx}/{total})...")
+        print(_format_dns_probe(res))
+
+    results = rotate_dns_resolvers(extra_resolvers, host=host, on_item=_on_item)
     if not results:
         print("  Список DNS-узлов пуст.")
         return 1
-    for r in results:
-        ip_s = r["ip"] or "—"
-        if r["ok"] or r["gate_ms"]:
-            timing = f"{r['total_ms']} мс (DNS {r['dns_ms']} + Gate {r['gate_ms']})"
-        else:
-            timing = f"DNS {r['dns_ms']} мс"
-        mark = "OK" if r["ok"] else "--"
-        print(f"  [{mark}] {r['label']} ({r['target']})\n      IP: {ip_s} | {timing} | {r['status']}")
 
     best = next((r for r in results if r["ok"]), None)
     print()
@@ -1186,6 +1241,14 @@ def run_gui() -> int:
     top.pack(fill=tk.X, padx=12, pady=(10, 6))
     tk.Label(top, text="ag-unblock (Linux)", fg="#f4f4f5", bg="#18181b",
              font=("TkDefaultFont", 13, "bold")).pack(side=tk.LEFT)
+    status_lbl = tk.Label(top, text="", fg="#a1a1aa", bg="#18181b", font=("TkDefaultFont", 9))
+    status_lbl.pack(side=tk.RIGHT)
+    no_dns_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(
+        top, text="Без DNS", variable=no_dns_var,
+        bg="#18181b", fg="#e4e4f5", selectcolor="#27272a",
+        activebackground="#18181b", activeforeground="#ffffff",
+    ).pack(side=tk.RIGHT, padx=(0, 12))
 
     btns = tk.Frame(root, bg="#18181b")
     btns.pack(fill=tk.X, padx=12, pady=6)
@@ -1198,6 +1261,8 @@ def run_gui() -> int:
 
     action_buttons: list[tk.Button] = []
     closing = False
+    task_lock = threading.Lock()
+    task_gen = 0
 
     class _ThreadLocalStream:
         def __init__(self, fallback):
@@ -1232,40 +1297,81 @@ def run_gui() -> int:
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
-    def append_log(text: str) -> None:
+    def clear_log() -> None:
         log.configure(state=tk.NORMAL)
         log.delete("1.0", tk.END)
+        log.configure(state=tk.DISABLED)
+
+    def append_chunk(text: str) -> None:
+        log.configure(state=tk.NORMAL)
         log.insert(tk.END, text)
         log.see(tk.END)
         log.configure(state=tk.DISABLED)
 
-    def run_task(fn) -> None:
+    class _TkStream:
+        def __init__(self, gen: int):
+            self._gen = gen
+
+        def write(self, s: str) -> int:
+            if s and not closing:
+                def _ui() -> None:
+                    if not closing and self._gen == task_gen:
+                        try:
+                            append_chunk(s)
+                        except tk.TclError:
+                            pass
+                try:
+                    root.after(0, _ui)
+                except (tk.TclError, RuntimeError):
+                    pass
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    def run_task(fn, title: str = "Выполняется...") -> None:
+        nonlocal task_gen
         if closing:
             return
-        for b in action_buttons:
-            b.configure(state=tk.DISABLED)
-        append_log("Выполняется...\n")
+        with task_lock:
+            task_gen += 1
+            my_gen = task_gen
+        clear_log()
+        status_lbl.configure(text=title)
+
+        def report_progress(msg: str) -> None:
+            if not closing:
+                def _ui() -> None:
+                    if not closing and my_gen == task_gen:
+                        try:
+                            status_lbl.configure(text=msg)
+                        except tk.TclError:
+                            pass
+                try:
+                    root.after(0, _ui)
+                except (tk.TclError, RuntimeError):
+                    pass
 
         def worker() -> None:
-            buf = io.StringIO()
-            stdout_proxy.set_target(buf)
-            stderr_proxy.set_target(buf)
+            stream = _TkStream(my_gen)
+            stdout_proxy.set_target(stream)
+            stderr_proxy.set_target(stream)
             try:
-                fn()
+                try:
+                    fn(report_progress)
+                except TypeError:
+                    fn()
             except Exception as e:
-                buf.write(f"\nОшибка: {e}\n")
+                stream.write(f"\nОшибка: {e}\n")
             finally:
                 stdout_proxy.set_target(None)
                 stderr_proxy.set_target(None)
-            out = buf.getvalue()
 
             def done() -> None:
-                if closing:
+                if closing or my_gen != task_gen:
                     return
                 try:
-                    append_log(out)
-                    for b in action_buttons:
-                        b.configure(state=tk.NORMAL)
+                    status_lbl.configure(text="Готово")
                 except tk.TclError:
                     pass
 
@@ -1277,11 +1383,46 @@ def run_gui() -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def open_revert_dialog() -> None:
+        items = list_revert_targets()
+        if not items:
+            run_task(lambda: print("Цели для отката не найдены."), title="Откат")
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("Выборочный откат")
+        dlg.geometry("560x320")
+        dlg.configure(bg="#18181b")
+        tk.Label(dlg, text="Выберите файлы для отката:", bg="#18181b", fg="#f4f4f5").pack(anchor="w", padx=12, pady=8)
+        vars_list: list[tuple[tk.BooleanVar, Path]] = []
+        for kind, p, patched, has_bak in items:
+            v = tk.BooleanVar(value=patched and has_bak)
+            state_s = f"{'пропатчен' if patched else 'не пропатчен'}, {'бэкап есть' if has_bak else 'нет бэкапа'}"
+            cb = tk.Checkbutton(
+                dlg, text=f"[{kind}] {p.name} ({state_s}) — {p}",
+                variable=v, bg="#18181b", fg="#e4e4e7", selectcolor="#27272a",
+                activebackground="#18181b", activeforeground="#ffffff", anchor="w",
+            )
+            if not (has_bak or patched):
+                cb.configure(state=tk.DISABLED)
+            cb.pack(fill=tk.X, padx=12, pady=2)
+            vars_list.append((v, p))
+
+        def do_revert() -> None:
+            selected = [str(p) for v, p in vars_list if v.get()]
+            dlg.destroy()
+            if selected:
+                run_task(lambda: cmd_revert(targets=selected), title="Откат выбранного...")
+
+        btn_row = tk.Frame(dlg, bg="#18181b")
+        btn_row.pack(fill=tk.X, padx=12, pady=10)
+        tk.Button(btn_row, text="Откатить выбранное", command=do_revert, bg="#2563eb", fg="#ffffff", relief=tk.FLAT, padx=10, pady=4).pack(side=tk.RIGHT)
+        tk.Button(btn_row, text="Отмена", command=dlg.destroy, bg="#27272a", fg="#f4f4f5", relief=tk.FLAT, padx=10, pady=4).pack(side=tk.RIGHT, padx=(0, 8))
+
     def add_folder() -> None:
         d = filedialog.askdirectory(title="Выберите папку установки Antigravity / IDE")
         if d:
             msg = save_custom_path(d)
-            run_task(lambda: (print(msg + "\n"), cmd_status()))
+            run_task(lambda: (print(msg + "\n"), cmd_status(no_dns=no_dns_var.get())), title="Проверка статуса...")
 
     def add_dns() -> None:
         val = simpledialog.askstring(
@@ -1291,23 +1432,25 @@ def run_gui() -> int:
         )
         if val and val.strip():
             msg = save_custom_resolver(val)
-            run_task(lambda: (print(msg + "\n"), cmd_dns_rotate()))
+            run_task(lambda rp: (print(msg + "\n"), cmd_dns_rotate(on_progress=rp)), title="Подбор DNS...")
 
-    for label, fn, bg in [
-        ("Статус", cmd_status, "#27272a"),
-        ("Применить патч", cmd_apply, "#2563eb"),
-        ("Откатить", cmd_revert, "#27272a"),
-        ("Проверить сеть", cmd_verify, "#27272a"),
-        ("Подбор DNS", cmd_dns_rotate, "#27272a"),
-        ("+ Папка", add_folder, "#27272a"),
-        ("+ DNS", add_dns, "#27272a"),
+    for label, fn, bg, title in [
+        ("Статус", lambda: cmd_status(no_dns=no_dns_var.get()), "#27272a", "Проверка статуса..."),
+        ("Применить патч", cmd_apply, "#2563eb", "Применение патчей..."),
+        ("Откатить", open_revert_dialog, "#27272a", "Откат..."),
+        ("Проверить сеть", lambda rp: cmd_verify(no_dns=no_dns_var.get(), on_progress=rp), "#27272a", "Проверка сети..."),
+        ("Подбор DNS", lambda rp: cmd_dns_rotate(on_progress=rp), "#27272a", "Подбор DNS..."),
+        ("+ Папка", add_folder, "#27272a", ""),
+        ("+ DNS", add_dns, "#27272a", ""),
     ]:
         if label == "+ Папка":
             cmd = add_folder
         elif label == "+ DNS":
             cmd = add_dns
+        elif label == "Откатить":
+            cmd = open_revert_dialog
         else:
-            cmd = lambda f=fn: run_task(f)
+            cmd = lambda f=fn, t=title: run_task(f, title=t)
         b = tk.Button(btns, text=label, command=cmd,
                       bg=bg, fg="#f4f4f5", activebackground="#3f3f46",
                       activeforeground="#ffffff", relief=tk.FLAT, padx=12, pady=6,
@@ -1342,16 +1485,19 @@ def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in ("gui", "--gui"):
         return run_gui()
     cmd = sys.argv[1]
+    flags = set(sys.argv[2:])
     extra = [_clean_path(p) for p in _parse_flag_values(sys.argv[2:], "--path")]
     extra_dns = _parse_flag_values(sys.argv[2:], "--dns")
+    targets = _parse_flag_values(sys.argv[2:], "--target")
+    no_dns = "--no-dns" in flags
     if cmd == "status":
-        return cmd_status(extra)
+        return cmd_status(extra, no_dns=no_dns)
     if cmd == "apply":
         return cmd_apply(extra)
     if cmd == "revert":
-        return cmd_revert(extra)
+        return cmd_revert(extra, targets=targets or None)
     if cmd == "verify":
-        return cmd_verify()
+        return cmd_verify(no_dns=no_dns)
     if cmd in ("dns", "dns-rotate"):
         return cmd_dns_rotate(extra_dns)
     if cmd == "add-path" and len(sys.argv) >= 3:

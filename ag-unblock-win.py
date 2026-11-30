@@ -11,10 +11,10 @@ ag-unblock-win — порт ag-unblock под Windows 10.
    проверяется командой verify (DNS через системный резолвер Windows + TLS + 401 от Google).
 
 Команды:
-  status              - состояние целей и DNS
+  status [--no-dns]   - состояние целей и DNS
   apply [--no-node]   - наложить патчи (--no-node пропускает node --check, если node не установлен)
-  revert              - откатить всё из backup/
-  verify              - проверка DNS-подмены, TLS-сертификата Google и ответа gate-хоста
+  revert [--target X] - откатить всё или выборочно цели, совпадающие с X (можно несколько --target)
+  verify [--no-dns]   - проверка DNS-подмены, TLS-сертификата Google и ответа gate-хоста
   dns / dns-rotate    - ротация бесплатных и добавленных DNS-узлов для поиска лучшего
   add-dns <резолвер>  - добавить DNS-резолвер (DoH URL https://... или IP[:порт])
 """
@@ -37,7 +37,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -1006,6 +1006,7 @@ def probe_dns_resolver(
 def rotate_dns_resolvers(
     extra_resolvers: list[str] | None = None,
     host: str = "daily-cloudcode-pa.googleapis.com",
+    on_item=None,
 ) -> list[dict]:
     global _ROTATION_OFFSET
     resolvers = all_dns_resolvers(extra_resolvers)
@@ -1015,15 +1016,22 @@ def rotate_dns_resolvers(
         shift = _ROTATION_OFFSET % len(resolvers)
         _ROTATION_OFFSET += 1
     rotated = resolvers[shift:] + resolvers[:shift]
-    with ThreadPoolExecutor(max_workers=min(8, len(rotated))) as pool:
-        results = list(pool.map(lambda item: probe_dns_resolver(item[0], item[1], host), rotated))
+    total = len(rotated)
+    results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=min(8, total)) as pool:
+        futs = [pool.submit(probe_dns_resolver, lbl, tgt, host) for lbl, tgt in rotated]
+        for idx, fut in enumerate(as_completed(futs), 1):
+            res = fut.result()
+            results.append(res)
+            if on_item is not None:
+                on_item(res, idx, total)
     results.sort(key=lambda r: (not r["ok"], r["total_ms"], r["dns_ms"]))
     return results
 
 
 # --- команды ---------------------------------------------------------------
 
-def cmd_status(extra_paths: list[Path] | None = None) -> int:
+def cmd_status(extra_paths: list[Path] | None = None, no_dns: bool = False) -> int:
     print("=== Клиентский гейт: патч ineligible -> inexigible ===")
     for p in find_bin_targets(extra_paths):
         if not p.exists():
@@ -1043,6 +1051,10 @@ def cmd_status(extra_paths: list[Path] | None = None) -> int:
         d = p.read_bytes()
         patched = _is_js_patched(d)
         print(f"  {p}\n      -> {'ПРОПАТЧЕН' if patched else 'НЕ ПРОПАТЧЕН'}")
+
+    if no_dns:
+        print("\n=== Сеть: пропущено (режим без DNS) ===")
+        return 0
 
     print("\n=== Сеть: DNS-подмена gate-хостов (системный резолвер) ===")
     for h in GATE_HOSTS + [AUTH_HOST]:
@@ -1072,14 +1084,48 @@ def cmd_apply(skip_node: bool = False, extra_paths: list[Path] | None = None) ->
     return 0 if ok else 1
 
 
-def cmd_revert(extra_paths: list[Path] | None = None) -> int:
-    ok = True
+def _matches_target(p: Path, filters: list[str]) -> bool:
+    candidates = {str(p).lower(), p.name.lower()}
+    try:
+        candidates.add(str(p.resolve()).lower())
+    except OSError:
+        pass
+    for raw in filters:
+        f = raw.strip().strip('"').strip("'").lower()
+        if not f:
+            continue
+        if any(f == c or f in c for c in candidates):
+            return True
+    return False
+
+
+def list_revert_targets(extra_paths: list[Path] | None = None) -> list[tuple[str, Path, bool, bool]]:
+    items: list[tuple[str, Path, bool, bool]] = []
     for p in find_bin_targets(extra_paths):
+        if p.exists() or backup_path(p).is_file():
+            items.append(("bin", p, _is_bin_patched(p) if p.is_file() else False, backup_path(p).is_file()))
+    for p in find_js_targets(extra_paths):
+        if p.exists() or backup_path(p).is_file():
+            items.append(("js", p, _is_js_file_patched(p) if p.is_file() else False, backup_path(p).is_file()))
+    return items
+
+
+def cmd_revert(extra_paths: list[Path] | None = None, targets: list[str] | None = None) -> int:
+    ok = True
+    bins = find_bin_targets(extra_paths)
+    jss = find_js_targets(extra_paths)
+    if targets:
+        bins = [p for p in bins if _matches_target(p, targets)]
+        jss = [p for p in jss if _matches_target(p, targets)]
+        if not bins and not jss:
+            print(f"Цели для отката не найдены: {', '.join(targets)}")
+            return 1
+    for p in bins:
         res = revert_binary(p)
         print(f"  {p}: {res}")
         if res.startswith("ОШИБКА"):
             ok = False
-    for p in find_js_targets(extra_paths):
+    for p in jss:
         res = revert_js(p)
         print(f"  {p}: {res}")
         if res.startswith("ОШИБКА"):
@@ -1095,55 +1141,75 @@ def _verify_host(h: str) -> tuple[str, list[str], list[str], str | None]:
     return h, ips, ips6, info
 
 
-def cmd_verify() -> int:
+def cmd_verify(no_dns: bool = False, on_progress=None) -> int:
     ok = True
     daily_ip = ""
-    hosts = GATE_HOSTS + [AUTH_HOST]
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        host_futs = [pool.submit(_verify_host, h) for h in hosts]
-        cf4_fut = pool.submit(cf_trace, socket.AF_INET)
-        cf6_fut = pool.submit(cf_trace, socket.AF_INET6)
-        geo_fut = pool.submit(google_geo_country)
-        host_results = [f.result() for f in host_futs]
-        cf4 = cf4_fut.result()
-        cf6 = cf6_fut.result()
-        g_country = geo_fut.result()
+    if not no_dns:
+        hosts = GATE_HOSTS + [AUTH_HOST]
+        print("=== DNS-подмена + TLS ===")
+        if on_progress:
+            on_progress(f"Проверка DNS + TLS (0/{len(hosts)})...")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            host_futs = {pool.submit(_verify_host, h): h for h in hosts}
+            cf4_fut = pool.submit(cf_trace, socket.AF_INET)
+            cf6_fut = pool.submit(cf_trace, socket.AF_INET6)
+            geo_fut = pool.submit(google_geo_country)
+            done_cnt = 0
+            for fut in as_completed(host_futs):
+                h, ips, ips6, info = fut.result()
+                done_cnt += 1
+                if on_progress:
+                    on_progress(f"Проверка DNS + TLS ({done_cnt}/{len(hosts)})...")
+                if not ips and not ips6:
+                    print(f"  {h}: НЕ РАЗРЕШАЕТСЯ")
+                    ok = False
+                    continue
+                if ips6:
+                    print(f"  {h} (IPv6 AAAA): {', '.join(ips6)}")
+                    if any(ip6 == "::1" or ip6.startswith("::ffff:127.") for ip6 in ips6):
+                        print("      ВНИМАНИЕ: локальный IPv6 редирект (::1)")
+                        ok = False
+                if not ips:
+                    ip6 = ips6[0]
+                    info6 = info or ""
+                    print(f"  {h}\n      {ip6}\n      сертификат: {info6}")
+                    if "Google" not in info6:
+                        print("      ВНИМАНИЕ: сертификат не Google")
+                        if "timeout" in info6.lower() or "timed out" in info6.lower() or "10060" in info6:
+                            print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
+                        ok = False
+                    continue
+                ip = ips[0]
+                if h == "daily-cloudcode-pa.googleapis.com":
+                    daily_ip = ip
+                if ip.startswith("127."):
+                    print(f"  {h}\n      {ip}\n      ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)")
+                    ok = False
+                    continue
+                info_s = info or ""
+                print(f"  {h}\n      {ip}\n      сертификат: {info_s}")
+                if "Google" not in info_s:
+                    print("      ВНИМАНИЕ: сертификат не Google")
+                    if "timeout" in info_s.lower() or "timed out" in info_s.lower() or "10060" in info_s:
+                        print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
+                    ok = False
 
-    print("=== DNS-подмена + TLS ===")
-    for h, ips, ips6, info in host_results:
-        if not ips and not ips6:
-            print(f"  {h}: НЕ РАЗРЕШАЕТСЯ")
-            ok = False
-            continue
-        if ips6:
-            print(f"  {h} (IPv6 AAAA): {', '.join(ips6)}")
-            if any(ip6 == "::1" or ip6.startswith("::ffff:127.") for ip6 in ips6):
-                print("      ВНИМАНИЕ: локальный IPv6 редирект (::1)")
-                ok = False
-        if not ips:
-            ip6 = ips6[0]
-            info6 = info or ""
-            print(f"  {h}\n      {ip6}\n      сертификат: {info6}")
-            if "Google" not in info6:
-                print("      ВНИМАНИЕ: сертификат не Google")
-                if "timeout" in info6.lower() or "timed out" in info6.lower() or "10060" in info6:
-                    print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
-                ok = False
-            continue
-        ip = ips[0]
-        if h == "daily-cloudcode-pa.googleapis.com":
-            daily_ip = ip
-        if ip.startswith("127."):
-            print(f"  {h}\n      {ip}\n      ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)")
-            ok = False
-            continue
-        info_s = info or ""
-        print(f"  {h}\n      {ip}\n      сертификат: {info_s}")
-        if "Google" not in info_s:
-            print("      ВНИМАНИЕ: сертификат не Google")
-            if "timeout" in info_s.lower() or "timed out" in info_s.lower() or "10060" in info_s:
-                print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
-            ok = False
+            if on_progress:
+                on_progress("Проверка внешнего IP и геолокации...")
+            cf4 = cf4_fut.result()
+            cf6 = cf6_fut.result()
+            g_country = geo_fut.result()
+    else:
+        print("=== DNS-подмена: пропущено (режим без DNS) ===")
+        if on_progress:
+            on_progress("Проверка внешнего IP и геолокации...")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            cf4_fut = pool.submit(cf_trace, socket.AF_INET)
+            cf6_fut = pool.submit(cf_trace, socket.AF_INET6)
+            geo_fut = pool.submit(google_geo_country)
+            cf4 = cf4_fut.result()
+            cf6 = cf6_fut.result()
+            g_country = geo_fut.result()
 
     print("\n=== Внешний IP и геолокация Google ===")
     loc4 = (cf4 or {}).get("loc", "")
@@ -1159,20 +1225,23 @@ def cmd_verify() -> int:
 
     print(f"  Геолокация Google: {g_country if g_country else 'не удалось определить'}")
 
-    if daily_ip and is_direct_google_ip(daily_ip) and loc4.upper() in BLOCKED_COUNTRIES:
+    if not no_dns and daily_ip and is_direct_google_ip(daily_ip) and loc4.upper() in BLOCKED_COUNTRIES:
         print(f"  ВНИМАНИЕ: нет ни VPN, ни DNS-подмены — трафик идёт напрямую из {loc4}")
         ok = False
     if loc4 and loc4.upper() not in BLOCKED_COUNTRIES and loc6.upper() in BLOCKED_COUNTRIES:
         print(f"  ВНИМАНИЕ: утечка IPv6 мимо VPN ({loc6})")
         ok = False
-    if g_country and g_country.upper() in BLOCKED_COUNTRIES and loc4 and loc4.upper() not in BLOCKED_COUNTRIES:
+    if not no_dns and g_country and g_country.upper() in BLOCKED_COUNTRIES and loc4 and loc4.upper() not in BLOCKED_COUNTRIES:
         print(f"  ВНИМАНИЕ: Google считает ваш VPN-сервер российским ({g_country}) — смените сервер/локацию или используйте DNS-подмену")
         ok = False
 
     print("\n=== Ответ сервера (401 = запрос дошёл до Google) ===")
+    if on_progress:
+        on_progress("Проверка ответа gate-сервера...")
     h = "daily-cloudcode-pa.googleapis.com"
-    if daily_ip and not daily_ip.startswith("127."):
-        resp, ms = probe_gate_timed(h, daily_ip)
+    probe_target = h if no_dns else daily_ip
+    if probe_target and not probe_target.startswith("127."):
+        resp, ms = probe_gate_timed(h, probe_target)
         print(f"  {h} ({ms} мс): {resp[:220]}")
         if "UNAUTHENTICATED" not in resp and '"code": 401' not in resp:
             print("      ВНИМАНИЕ: не 401")
@@ -1181,23 +1250,29 @@ def cmd_verify() -> int:
     return 0 if ok else 1
 
 
-def cmd_dns_rotate(extra_resolvers: list[str] | None = None) -> int:
+def _format_dns_probe(r: dict) -> str:
+    ip_s = r["ip"] or "—"
+    if r["ok"] or r["gate_ms"]:
+        timing = f"{r['total_ms']} мс (DNS {r['dns_ms']} + Gate {r['gate_ms']})"
+    else:
+        timing = f"DNS {r['dns_ms']} мс"
+    mark = "OK" if r["ok"] else "--"
+    return f"  [{mark}] {r['label']} ({r['target']})\n      IP: {ip_s} | {timing} | {r['status']}"
+
+
+def cmd_dns_rotate(extra_resolvers: list[str] | None = None, on_progress=None) -> int:
     host = GATE_HOSTS[0]
     print(f"=== Ротация DNS-узлов (поиск лучшего для {host}) ===")
-    results = rotate_dns_resolvers(extra_resolvers, host=host)
+
+    def _on_item(res: dict, idx: int, total: int) -> None:
+        if on_progress:
+            on_progress(f"Подбор DNS ({idx}/{total})...")
+        print(_format_dns_probe(res))
+
+    results = rotate_dns_resolvers(extra_resolvers, host=host, on_item=_on_item)
     if not results:
         print("  Список DNS-узлов пуст.")
         return 1
-    for r in results:
-        ip_s = r["ip"] or "—"
-        if r["ok"]:
-            timing = f"{r['total_ms']} мс (DNS {r['dns_ms']} + Gate {r['gate_ms']})"
-        elif r["gate_ms"]:
-            timing = f"{r['total_ms']} мс (DNS {r['dns_ms']} + Gate {r['gate_ms']})"
-        else:
-            timing = f"DNS {r['dns_ms']} мс"
-        mark = "OK" if r["ok"] else "--"
-        print(f"  [{mark}] {r['label']} ({r['target']})\n      IP: {ip_s} | {timing} | {r['status']}")
 
     best = next((r for r in results if r["ok"]), None)
     print()
@@ -1244,12 +1319,19 @@ def _last_model_response_time() -> str | None:
     return dt.strftime("%d.%m %H:%M")
 
 
-def _bypass_summary() -> tuple[str, str, str]:
+def _bypass_summary(no_dns: bool = False) -> tuple[str, str, str]:
     bins = [p for p in find_bin_targets() if p.is_file()]
     jss = [p for p in find_js_targets() if p.is_file()]
     bins_ok = bool(bins) and all(_is_bin_patched(p) for p in bins)
     jss_ok = (not jss) or all(_is_js_file_patched(p) for p in jss)
     local_ok = bins_ok and jss_ok
+
+    model_ts = _last_model_response_time()
+    if no_dns:
+        last_resp = f"Ответ модели: {model_ts}" if model_ts else "Режим: без DNS"
+        if local_ok:
+            return "ok", "Обход: локально (без DNS)", last_resp
+        return "off", "Обход: не работает (без DNS)", last_resp
 
     ips = resolve("daily-cloudcode-pa.googleapis.com")
     ms = 0
@@ -1259,7 +1341,6 @@ def _bypass_summary() -> tuple[str, str, str]:
         resp, ms = probe_gate_timed("daily-cloudcode-pa.googleapis.com", ips[0])
         gate_ok = "UNAUTHENTICATED" in resp or '"code": 401' in resp
 
-    model_ts = _last_model_response_time()
     if model_ts:
         last_resp = f"Ответ модели: {model_ts}"
     elif gate_ok:
@@ -1337,11 +1418,12 @@ def _set_win_dark_titlebar(hwnd: int, dark: bool) -> None:
 def run_gui() -> int:
     try:
         from PySide6.QtCore import QByteArray, QObject, Qt, QTimer, Signal
-        from PySide6.QtGui import QAction, QFont, QGuiApplication, QIcon, QPainter, QPixmap
+        from PySide6.QtGui import QAction, QFont, QGuiApplication, QIcon, QPainter, QPixmap, QTextCursor
         from PySide6.QtSvg import QSvgRenderer
         from PySide6.QtWidgets import (
-            QApplication, QCheckBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QMenu,
-            QPlainTextEdit, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
+            QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+            QHBoxLayout, QInputDialog, QLabel, QMenu, QPlainTextEdit, QProgressBar,
+            QPushButton, QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget,
         )
     except Exception:
         print("PySide6 не найден — используйте CLI-команды.")
@@ -1398,7 +1480,9 @@ def run_gui() -> int:
     stderr_proxy = _ThreadLocalStream(sys.stderr)
 
     class _TaskBridge(QObject):
-        finished = Signal(str)
+        log_clear = Signal()
+        log_chunk = Signal(int, str)
+        task_state = Signal(int, bool, str)
         status_updated = Signal(str, str, str)
 
     force_quit = False
@@ -1437,21 +1521,35 @@ def run_gui() -> int:
     status_dot = QLabel("●")
     status_dot.setStyleSheet("color: #eab308;")
     bypass_lbl = QLabel("Обход: проверка...")
+    task_lbl = QLabel("")
+    progress_bar = QProgressBar()
+    progress_bar.setRange(0, 0)
+    progress_bar.setFixedWidth(90)
+    progress_bar.setFixedHeight(10)
+    progress_bar.setTextVisible(False)
+    progress_bar.hide()
     resp_lbl = QLabel("Последний ответ: —")
     status_layout.addWidget(status_dot)
     status_layout.addWidget(bypass_lbl)
+    status_layout.addWidget(progress_bar)
+    status_layout.addWidget(task_lbl)
     status_layout.addStretch(1)
     status_layout.addWidget(resp_lbl)
     root_layout.addLayout(status_layout)
 
     skip_node_cb = QCheckBox("Без Node.js")
     skip_node_cb.setChecked(False)
+    no_dns_cb = QCheckBox("Без DNS")
+    no_dns_cb.setChecked(False)
 
     action_buttons: list[QPushButton] = []
     bridge = _TaskBridge()
     closing = False
-    busy_lock = threading.Lock()
-    is_busy = False
+    task_lock = threading.Lock()
+    poll_lock = threading.Lock()
+    is_poll_busy = False
+    is_mutating = False
+    task_gen = 0
 
     tray = QSystemTrayIcon(win)
     tray.setToolTip("ag-unblock")
@@ -1537,12 +1635,41 @@ def run_gui() -> int:
             }}
         """)
 
-    def on_done(out: str) -> None:
+    class _SignalStream:
+        def __init__(self, gen: int):
+            self._gen = gen
+
+        def write(self, s: str) -> int:
+            if s and not closing:
+                bridge.log_chunk.emit(self._gen, s)
+            return len(s)
+
+        def flush(self) -> None:
+            pass
+
+    def on_log_clear() -> None:
         if closing:
             return
-        log.setPlainText(out)
-        for b in action_buttons:
-            b.setEnabled(True)
+        log.clear()
+
+    def on_log_chunk(gen: int, chunk: str) -> None:
+        if closing or gen != task_gen:
+            return
+        cursor = log.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertText(chunk)
+        log.setTextCursor(cursor)
+        log.ensureCursorVisible()
+
+    def on_task_state(gen: int, running: bool, text: str) -> None:
+        if closing or gen != task_gen:
+            return
+        if running:
+            progress_bar.show()
+            task_lbl.setText(text)
+        else:
+            progress_bar.hide()
+            task_lbl.setText(text)
 
     def on_status_updated(state: str, bypass_text: str, last_resp_text: str) -> None:
         if closing:
@@ -1553,74 +1680,142 @@ def run_gui() -> int:
         resp_lbl.setText(last_resp_text)
         tray.setToolTip(f"ag-unblock — {bypass_text} | {last_resp_text}")
 
-    bridge.finished.connect(on_done)
+    bridge.log_clear.connect(on_log_clear)
+    bridge.log_chunk.connect(on_log_chunk)
+    bridge.task_state.connect(on_task_state)
     bridge.status_updated.connect(on_status_updated)
 
-    def run_task(fn) -> None:
-        nonlocal is_busy
+    def run_task(fn, title: str = "Выполнение...", mutating: bool = False) -> None:
+        nonlocal task_gen, is_mutating
         if closing:
             return
-        with busy_lock:
-            if is_busy:
+        with task_lock:
+            if mutating and is_mutating:
                 return
-            is_busy = True
-        for b in action_buttons:
-            b.setEnabled(False)
-        log.setPlainText("Выполняется...\n")
+            if mutating:
+                is_mutating = True
+            task_gen += 1
+            my_gen = task_gen
+        bridge.log_clear.emit()
+        bridge.task_state.emit(my_gen, True, title)
+
+        def report_progress(msg: str) -> None:
+            if not closing:
+                bridge.task_state.emit(my_gen, True, msg)
 
         def worker() -> None:
-            nonlocal is_busy
-            buf = io.StringIO()
-            stdout_proxy.set_target(buf)
-            stderr_proxy.set_target(buf)
+            nonlocal is_mutating
+            stream = _SignalStream(my_gen)
+            stdout_proxy.set_target(stream)
+            stderr_proxy.set_target(stream)
             try:
-                fn()
+                try:
+                    fn(report_progress)
+                except TypeError:
+                    fn()
             except Exception as e:
-                buf.write(f"\nОшибка: {e}\n")
+                stream.write(f"\nОшибка: {e}\n")
             finally:
                 stdout_proxy.set_target(None)
                 stderr_proxy.set_target(None)
+                if mutating:
+                    with task_lock:
+                        is_mutating = False
             if not closing:
-                bridge.finished.emit(buf.getvalue())
+                bridge.task_state.emit(my_gen, False, "Готово")
                 try:
-                    state, bypass_text, last_resp_text = _bypass_summary()
+                    state, bypass_text, last_resp_text = _bypass_summary(no_dns=no_dns_cb.isChecked())
                     if not closing:
                         bridge.status_updated.emit(state, bypass_text, last_resp_text)
                 except Exception:
                     pass
-            with busy_lock:
-                is_busy = False
 
         threading.Thread(target=worker, daemon=True).start()
 
     def refresh_status_only() -> None:
-        nonlocal is_busy
+        nonlocal is_poll_busy
         if closing:
             return
-        with busy_lock:
-            if is_busy:
+        with poll_lock:
+            if is_poll_busy:
                 return
-            is_busy = True
+            is_poll_busy = True
 
         def worker() -> None:
-            nonlocal is_busy
+            nonlocal is_poll_busy
             try:
-                state, bypass_text, last_resp_text = _bypass_summary()
+                state, bypass_text, last_resp_text = _bypass_summary(no_dns=no_dns_cb.isChecked())
                 if not closing:
                     bridge.status_updated.emit(state, bypass_text, last_resp_text)
             except Exception:
                 pass
             finally:
-                with busy_lock:
-                    is_busy = False
+                with poll_lock:
+                    is_poll_busy = False
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def open_revert_dialog() -> None:
+        items = list_revert_targets()
+        if not items:
+            run_task(lambda: print("Цели для отката не найдены."), title="Откат")
+            return
+        dlg = QDialog(win)
+        dlg.setWindowTitle("Выборочный откат")
+        dlg.resize(560, 320)
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel("Выберите файлы для отката к оригиналу из backup/:"))
+        scroll = QScrollArea(dlg)
+        scroll.setWidgetResizable(True)
+        box_host = QWidget()
+        box_layout = QVBoxLayout(box_host)
+        box_layout.setSpacing(4)
+        cbs: list[tuple[QCheckBox, Path]] = []
+        for kind, p, patched, has_bak in items:
+            state_parts = []
+            if patched:
+                state_parts.append("пропатчен")
+            else:
+                state_parts.append("не пропатчен")
+            state_parts.append("бэкап есть" if has_bak else "нет бэкапа")
+            cb = QCheckBox(f"[{kind}] {p.name} — {', '.join(state_parts)}\n    {p}")
+            cb.setChecked(patched and has_bak)
+            cb.setEnabled(has_bak or patched)
+            box_layout.addWidget(cb)
+            cbs.append((cb, p))
+        box_layout.addStretch(1)
+        scroll.setWidget(box_host)
+        v.addWidget(scroll, 1)
+
+        sel_row = QHBoxLayout()
+        btn_all = QPushButton("Выбрать все")
+        btn_none = QPushButton("Снять все")
+        btn_all.clicked.connect(lambda: [cb.setChecked(True) for cb, _ in cbs if cb.isEnabled()])
+        btn_none.clicked.connect(lambda: [cb.setChecked(False) for cb, _ in cbs])
+        sel_row.addWidget(btn_all)
+        sel_row.addWidget(btn_none)
+        sel_row.addStretch(1)
+        v.addLayout(sel_row)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Откатить выбранное")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        v.addWidget(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            selected = [str(p) for cb, p in cbs if cb.isChecked()]
+            if selected:
+                run_task(lambda: cmd_revert(targets=selected), title="Откат выбранного...", mutating=True)
 
     def add_folder() -> None:
         d = QFileDialog.getExistingDirectory(win, "Выберите папку установки Antigravity / IDE")
         if d:
             msg = save_custom_path(d)
-            run_task(lambda: (print(msg + "\n"), cmd_status()))
+            run_task(lambda: (print(msg + "\n"), cmd_status(no_dns=no_dns_cb.isChecked())), title="Статус...")
 
     def add_dns() -> None:
         val, ok = QInputDialog.getText(
@@ -1630,16 +1825,16 @@ def run_gui() -> int:
         )
         if ok and val.strip():
             msg = save_custom_resolver(val)
-            run_task(lambda: (print(msg + "\n"), cmd_dns_rotate()))
+            run_task(lambda rp: (print(msg + "\n"), cmd_dns_rotate(on_progress=rp)), title="Подбор DNS...")
 
-    for label, fn, is_primary in [
-        ("Статус", cmd_status, False),
-        ("Применить", lambda: cmd_apply(skip_node=skip_node_cb.isChecked()), True),
-        ("Откатить", cmd_revert, False),
-        ("Сеть", cmd_verify, False),
-        ("Подбор DNS", cmd_dns_rotate, False),
-        ("+ Папка", add_folder, False),
-        ("+ DNS", add_dns, False),
+    for label, fn, is_primary, title, mutating in [
+        ("Статус", lambda: cmd_status(no_dns=no_dns_cb.isChecked()), False, "Проверка статуса...", False),
+        ("Применить", lambda: cmd_apply(skip_node=skip_node_cb.isChecked()), True, "Применение патчей...", True),
+        ("Откатить", open_revert_dialog, False, "Откат...", True),
+        ("Сеть", lambda rp: cmd_verify(no_dns=no_dns_cb.isChecked(), on_progress=rp), False, "Проверка сети...", False),
+        ("Подбор DNS", lambda rp: cmd_dns_rotate(on_progress=rp), False, "Подбор DNS...", False),
+        ("+ Папка", add_folder, False, "", False),
+        ("+ DNS", add_dns, False, "", False),
     ]:
         btn = QPushButton(label)
         if is_primary:
@@ -1649,13 +1844,17 @@ def run_gui() -> int:
             btn.clicked.connect(add_folder)
         elif label == "+ DNS":
             btn.clicked.connect(add_dns)
+        elif label == "Откатить":
+            btn.clicked.connect(open_revert_dialog)
         else:
-            btn.clicked.connect(lambda _checked=False, f=fn: run_task(f))
+            btn.clicked.connect(lambda _checked=False, f=fn, t=title, m=mutating: run_task(f, title=t, mutating=m))
         bar_layout.addWidget(btn)
         action_buttons.append(btn)
 
     bar_layout.addStretch(1)
     bar_layout.addWidget(skip_node_cb)
+    bar_layout.addWidget(no_dns_cb)
+    no_dns_cb.toggled.connect(lambda _c: refresh_status_only())
 
     def show_window() -> None:
         win.showNormal()
@@ -1672,9 +1871,9 @@ def run_gui() -> int:
     act_open = QAction("Открыть", tray_menu)
     act_open.triggered.connect(show_window)
     act_status = QAction("Статус", tray_menu)
-    act_status.triggered.connect(lambda: run_task(cmd_status))
+    act_status.triggered.connect(lambda: run_task(lambda: cmd_status(no_dns=no_dns_cb.isChecked()), title="Проверка статуса..."))
     act_apply = QAction("Применить", tray_menu)
-    act_apply.triggered.connect(lambda: run_task(lambda: cmd_apply(skip_node=skip_node_cb.isChecked())))
+    act_apply.triggered.connect(lambda: run_task(lambda: cmd_apply(skip_node=skip_node_cb.isChecked()), title="Применение патчей...", mutating=True))
     act_autostart = QAction("Автозапуск с Windows", tray_menu)
     act_autostart.setCheckable(True)
     act_autostart.setChecked(_is_autostart_enabled())
@@ -1725,7 +1924,7 @@ def run_gui() -> int:
     sys.stdout, sys.stderr = stdout_proxy, stderr_proxy
     try:
         poll_timer.start()
-        QTimer.singleShot(50, lambda: run_task(cmd_status))
+        QTimer.singleShot(50, lambda: run_task(lambda: cmd_status(no_dns=no_dns_cb.isChecked()), title="Проверка статуса..."))
         return app.exec()
     finally:
         closing = True
@@ -1751,14 +1950,16 @@ def main() -> int:
     flags = set(sys.argv[2:])
     extra = [_clean_path(p) for p in _parse_flag_values(sys.argv[2:], "--path")]
     extra_dns = _parse_flag_values(sys.argv[2:], "--dns")
+    targets = _parse_flag_values(sys.argv[2:], "--target")
+    no_dns = "--no-dns" in flags
     if cmd == "status":
-        return cmd_status(extra)
+        return cmd_status(extra, no_dns=no_dns)
     if cmd == "apply":
         return cmd_apply(skip_node="--no-node" in flags, extra_paths=extra)
     if cmd == "revert":
-        return cmd_revert(extra)
+        return cmd_revert(extra, targets=targets or None)
     if cmd == "verify":
-        return cmd_verify()
+        return cmd_verify(no_dns=no_dns)
     if cmd in ("dns", "dns-rotate"):
         return cmd_dns_rotate(extra_dns)
     if cmd == "add-path" and len(sys.argv) >= 3:
