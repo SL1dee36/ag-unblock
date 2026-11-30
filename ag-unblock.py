@@ -29,21 +29,30 @@ ag-unblock — обход региональных ограничений Antigr
 Команды:
   status   - что пропатчено, что нет, и что с сетью
   apply    - наложить патчи (с бэкапами)
-  revert   - откатить всё
-  verify   - сетевая проверка: DNS-подмена + TLS + ответ сервера
+  revert              - откатить всё
+  verify              - сетевая проверка: DNS-подмена + TLS + ответ сервера
+  dns / dns-rotate    - ротация бесплатных и добавленных DNS-узлов для поиска лучшего
+  add-dns <резолвер>  - добавить DNS-резолвер (DoH URL https://... или IP[:порт])
 """
 
+import base64
 import hashlib
 import io
+import ipaddress
 import os
+import random
 import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
+import time
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # --- патч клиентского гейта ------------------------------------------------
@@ -96,6 +105,7 @@ DEFAULT_JS_TARGETS = [
 # Бэкапы и пользовательские пути лежат рядом с инструментом.
 BACKUP_DIR = Path(__file__).resolve().parent / "backup"
 PATHS_FILE = Path(__file__).resolve().parent / "paths.txt"
+RESOLVERS_FILE = Path(__file__).resolve().parent / "resolvers.txt"
 MARKER = b"// UNLOCKED-BY-AG-UNBLOCK"
 _LEGACY_MARKERS = (
     b'userTier: { id: "pro", description: "Pro" }',
@@ -115,6 +125,23 @@ GATE_HOSTS = [
 ]
 AUTH_HOST = "oauth2.googleapis.com"
 BLOCKED_COUNTRIES = {"RU", "BY", "RUSSIA", "BELARUS"}
+
+DEFAULT_DNS_RESOLVERS: list[tuple[str, str]] = [
+    ("Comss.one DoH", "https://dns.comss.one/dns-query"),
+    ("Comss.one Router DoH", "https://router.comss.one/dns-query"),
+    ("Comss.one UDP", "195.133.25.16"),
+    ("Xbox-DNS DoH", "https://xbox-dns.ru/dns-query"),
+    ("Xbox-DNS UDP 1", "111.88.96.54"),
+    ("Xbox-DNS UDP 2", "111.88.96.55"),
+    ("Malw.link DoH", "https://dns.malw.link/dns-query"),
+    ("Malw.link UDP 1", "179.254.166.171"),
+    ("Malw.link UDP 2", "164.5.224.81"),
+    ("Cloudflare DoH", "https://cloudflare-dns.com/dns-query"),
+    ("Google DoH", "https://dns.google/dns-query"),
+    ("Quad9 DoH", "https://dns.quad9.net/dns-query"),
+    ("AdGuard DoH", "https://dns.adguard-dns.com/dns-query"),
+    ("Control D Free DoH", "https://freedns.controld.com/p0"),
+]
 
 
 def _clean_path(raw: str) -> Path:
@@ -585,6 +612,360 @@ def google_geo_country() -> str | None:
     return None
 
 
+def _decode_chunked(raw_body: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(raw_body)
+    while pos < n:
+        crlf = raw_body.find(b"\r\n", pos)
+        if crlf == -1:
+            break
+        size_part = raw_body[pos:crlf].split(b";", 1)[0].strip()
+        try:
+            chunk_size = int(size_part, 16)
+        except ValueError:
+            return raw_body
+        pos = crlf + 2
+        if chunk_size == 0:
+            break
+        out.extend(raw_body[pos:pos + chunk_size])
+        pos += chunk_size + 2
+    return bytes(out)
+
+
+def probe_gate_timed(host: str, ip: str) -> tuple[str, int]:
+    body = b'{"metadata":{"pluginType":"ANTIGRAVITY","ideType":"IDE"}}'
+    req = (
+        f"POST /v1internal:loadCodeAssist HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        f"Authorization: Bearer probe\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode() + body
+    t0 = time.perf_counter()
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((ip, 443), timeout=15) as s:
+            with ctx.wrap_socket(s, server_hostname=host) as ss:
+                ss.sendall(req)
+                chunks = []
+                while True:
+                    buf = ss.recv(4096)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+        ms = int((time.perf_counter() - t0) * 1000)
+        raw_bytes = b"".join(chunks)
+        if b"\r\n\r\n" not in raw_bytes:
+            return raw_bytes.decode("utf-8", errors="replace"), ms
+        head_bytes, body_bytes = raw_bytes.split(b"\r\n\r\n", 1)
+        head_text = head_bytes.decode("latin-1", errors="replace")
+        status_line = head_text.splitlines()[0] if head_text else ""
+        if "transfer-encoding: chunked" in head_text.lower():
+            body_bytes = _decode_chunked(body_bytes)
+        body_text = body_bytes.decode("utf-8", errors="replace")
+        return (f"[{status_line}] {body_text}" if status_line else body_text), ms
+    except Exception as e:
+        ms = int((time.perf_counter() - t0) * 1000)
+        return f"ошибка запроса: {type(e).__name__}: {e}", ms
+
+
+# --- бесплатные DNS-узлы, свои резолверы и ротация -------------------------
+
+def _parse_udp_endpoint(target: str) -> tuple[str, int] | None:
+    s = target.strip()
+    if not s:
+        return None
+    if s.startswith("["):
+        m = re.fullmatch(r"\[([^\]]+)\](?::(\d+))?", s)
+        if not m:
+            return None
+        ip_str, port_str = m.group(1), m.group(2)
+        port = int(port_str) if port_str else 53
+    elif s.count(":") == 1:
+        ip_str, port_str = s.rsplit(":", 1)
+        if not port_str.isdigit():
+            return None
+        port = int(port_str)
+    else:
+        ip_str, port = s, 53
+    if not (1 <= port <= 65535):
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return None
+    return str(ip_obj), port
+
+
+def _parse_resolver_entry(raw: str) -> tuple[str, str] | None:
+    s = raw.strip().strip('"').strip("'")
+    if not s or s.startswith("#"):
+        return None
+    if "|" in s:
+        label, target = (part.strip() for part in s.split("|", 1))
+    else:
+        label, target = "", s
+    if target.lower().startswith("https://"):
+        parsed = urllib.parse.urlparse(target)
+        if not parsed.netloc:
+            return None
+        return (label or parsed.netloc), target
+    ep = _parse_udp_endpoint(target)
+    if ep is None:
+        return None
+    ip_str, port = ep
+    norm = f"[{ip_str}]:{port}" if ":" in ip_str and port != 53 else (f"{ip_str}:{port}" if port != 53 else ip_str)
+    return (label or norm), norm
+
+
+def load_custom_resolvers() -> list[tuple[str, str]]:
+    if not RESOLVERS_FILE.is_file():
+        return []
+    out: list[tuple[str, str]] = []
+    for line in RESOLVERS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+        entry = _parse_resolver_entry(line)
+        if entry is not None:
+            out.append(entry)
+    return out
+
+
+def save_custom_resolver(raw: str) -> str:
+    entry = _parse_resolver_entry(raw)
+    if entry is None:
+        return (
+            f"ошибка: неверный формат DNS-резолвера ({raw!r}). "
+            "Укажите DoH URL (https://...) или IP[:порт], можно с именем: Имя | адрес"
+        )
+    label, target = entry
+    existing = {t.lower() for _, t in DEFAULT_DNS_RESOLVERS + load_custom_resolvers()}
+    if target.lower() in existing:
+        return f"резолвер уже в списке: {label} ({target})"
+    line = f"{label} | {target}" if label != target else target
+    with RESOLVERS_FILE.open("a", encoding="utf-8") as f:
+        f.write(f"{line}\n")
+    return f"добавлен DNS-резолвер: {label} ({target})"
+
+
+def all_dns_resolvers(extra_resolvers: list[str] | None = None) -> list[tuple[str, str]]:
+    merged: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label, target in DEFAULT_DNS_RESOLVERS + load_custom_resolvers():
+        key = target.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append((label, target))
+    for raw in extra_resolvers or []:
+        entry = _parse_resolver_entry(raw)
+        if entry is not None:
+            label, target = entry
+            key = target.lower()
+            if key not in seen:
+                seen.add(key)
+                merged.append((label, target))
+    return merged
+
+
+def _build_dns_query(host: str, qtype: int = 1) -> tuple[int, bytes]:
+    tx_id = random.randint(0, 0xFFFF)
+    header = struct.pack("!HHHHHH", tx_id, 0x0100, 1, 0, 0, 0)
+    qname = b"".join(
+        bytes([len(part)]) + part.encode("ascii")
+        for part in host.strip(".").split(".")
+        if part
+    ) + b"\x00"
+    question = qname + struct.pack("!HH", qtype, 1)
+    return tx_id, header + question
+
+
+def _skip_dns_name(pkt: bytes, offset: int) -> int:
+    n = len(pkt)
+    while offset < n:
+        length = pkt[offset]
+        if length == 0:
+            return offset + 1
+        if (length & 0xC0) == 0xC0:
+            return offset + 2 if offset + 2 <= n else n
+        offset += 1 + length
+    return n
+
+
+def _parse_dns_ips(pkt: bytes, expected_qtype: int = 1, expected_id: int | None = None) -> list[str]:
+    if len(pkt) < 12:
+        return []
+    tx_id, flags, qdcount, ancount, _, _ = struct.unpack("!HHHHHH", pkt[:12])
+    if expected_id is not None and tx_id != expected_id:
+        return []
+    if (flags & 0x0F) != 0:
+        return []
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_dns_name(pkt, offset) + 4
+        if offset > len(pkt):
+            return []
+    ips: list[str] = []
+    for _ in range(ancount):
+        offset = _skip_dns_name(pkt, offset)
+        if offset + 10 > len(pkt):
+            break
+        rtype, _rclass, _ttl, rdlength = struct.unpack("!HHIH", pkt[offset:offset + 10])
+        offset += 10
+        rdata = pkt[offset:offset + rdlength]
+        offset += rdlength
+        if len(rdata) != rdlength:
+            break
+        if rtype == expected_qtype == 1 and rdlength == 4:
+            ip = socket.inet_ntop(socket.AF_INET, rdata)
+            if ip not in ips:
+                ips.append(ip)
+        elif rtype == expected_qtype == 28 and rdlength == 16:
+            ip = socket.inet_ntop(socket.AF_INET6, rdata)
+            if ip not in ips:
+                ips.append(ip)
+    return ips
+
+
+def resolve_via_dns(host: str, resolver_target: str, timeout: float = 4.0) -> tuple[list[str], int, str | None]:
+    tx_id, pkt = _build_dns_query(host, qtype=1)
+    t0 = time.perf_counter()
+    try:
+        if resolver_target.lower().startswith("https://"):
+            req = urllib.request.Request(
+                resolver_target,
+                data=pkt,
+                headers={
+                    "Content-Type": "application/dns-message",
+                    "Accept": "application/dns-message",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read()
+            except urllib.error.HTTPError as he:
+                if he.code not in (405, 415, 505):
+                    raise
+                b64 = base64.urlsafe_b64encode(pkt).decode("ascii").rstrip("=")
+                sep = "&" if "?" in resolver_target else "?"
+                get_req = urllib.request.Request(
+                    f"{resolver_target}{sep}dns={b64}",
+                    headers={"Accept": "application/dns-message"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(get_req, timeout=timeout) as resp:
+                    raw = resp.read()
+            ms = int((time.perf_counter() - t0) * 1000)
+            return _parse_dns_ips(raw, expected_qtype=1), ms, None
+
+        ep = _parse_udp_endpoint(resolver_target)
+        if ep is None:
+            return [], 0, "некорректный адрес"
+        ip_str, port = ep
+        family = socket.AF_INET6 if ":" in ip_str else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(pkt, (ip_str, port))
+            raw, _ = sock.recvfrom(4096)
+        ms = int((time.perf_counter() - t0) * 1000)
+        return _parse_dns_ips(raw, expected_qtype=1, expected_id=tx_id), ms, None
+    except Exception as e:
+        ms = int((time.perf_counter() - t0) * 1000)
+        return [], ms, f"{type(e).__name__}: {e}"
+
+
+_ROTATION_LOCK = threading.Lock()
+_ROTATION_OFFSET = 0
+
+
+def probe_dns_resolver(
+    label: str,
+    target: str,
+    host: str = "daily-cloudcode-pa.googleapis.com",
+) -> dict:
+    ips, dns_ms, err = resolve_via_dns(host, target)
+    if err or not ips:
+        return {
+            "label": label,
+            "target": target,
+            "ip": "",
+            "dns_ms": dns_ms,
+            "gate_ms": 0,
+            "total_ms": dns_ms,
+            "ok": False,
+            "status": f"DNS ошибка ({err})" if err else "нет A-записи",
+        }
+    ip = ips[0]
+    if ip.startswith("127."):
+        return {
+            "label": label,
+            "target": target,
+            "ip": ip,
+            "dns_ms": dns_ms,
+            "gate_ms": 0,
+            "total_ms": dns_ms,
+            "ok": False,
+            "status": "локальный редирект 127.*",
+        }
+    cert = cert_info(host, ip)
+    if "Google" not in cert:
+        return {
+            "label": label,
+            "target": target,
+            "ip": ip,
+            "dns_ms": dns_ms,
+            "gate_ms": 0,
+            "total_ms": dns_ms,
+            "ok": False,
+            "status": f"TLS не Google ({cert[:45]})",
+        }
+    resp, gate_ms = probe_gate_timed(host, ip)
+    total_ms = dns_ms + gate_ms
+    if "UNAUTHENTICATED" in resp or '"code": 401' in resp:
+        return {
+            "label": label,
+            "target": target,
+            "ip": ip,
+            "dns_ms": dns_ms,
+            "gate_ms": gate_ms,
+            "total_ms": total_ms,
+            "ok": True,
+            "status": "OK (401)",
+        }
+    if "User location is not supported" in resp or "FAILED_PRECONDITION" in resp:
+        status = "блок региона (400)"
+    else:
+        status = resp.splitlines()[0][:55]
+    return {
+        "label": label,
+        "target": target,
+        "ip": ip,
+        "dns_ms": dns_ms,
+        "gate_ms": gate_ms,
+        "total_ms": total_ms,
+        "ok": False,
+        "status": status,
+    }
+
+
+def rotate_dns_resolvers(
+    extra_resolvers: list[str] | None = None,
+    host: str = "daily-cloudcode-pa.googleapis.com",
+) -> list[dict]:
+    global _ROTATION_OFFSET
+    resolvers = all_dns_resolvers(extra_resolvers)
+    if not resolvers:
+        return []
+    with _ROTATION_LOCK:
+        shift = _ROTATION_OFFSET % len(resolvers)
+        _ROTATION_OFFSET += 1
+    rotated = resolvers[shift:] + resolvers[:shift]
+    with ThreadPoolExecutor(max_workers=min(8, len(rotated))) as pool:
+        results = list(pool.map(lambda item: probe_dns_resolver(item[0], item[1], host), rotated))
+    results.sort(key=lambda r: (not r["ok"], r["total_ms"], r["dns_ms"]))
+    return results
+
+
 # --- команды ---------------------------------------------------------------
 
 def cmd_status(extra_paths: list[Path] | None = None) -> int:
@@ -752,10 +1133,39 @@ def cmd_verify() -> int:
     return 0 if ok else 1
 
 
+def cmd_dns_rotate(extra_resolvers: list[str] | None = None) -> int:
+    host = GATE_HOSTS[0]
+    print(f"=== Ротация DNS-узлов (поиск лучшего для {host}) ===")
+    results = rotate_dns_resolvers(extra_resolvers, host=host)
+    if not results:
+        print("  Список DNS-узлов пуст.")
+        return 1
+    for r in results:
+        ip_s = r["ip"] or "—"
+        if r["ok"] or r["gate_ms"]:
+            timing = f"{r['total_ms']} мс (DNS {r['dns_ms']} + Gate {r['gate_ms']})"
+        else:
+            timing = f"DNS {r['dns_ms']} мс"
+        mark = "OK" if r["ok"] else "--"
+        print(f"  [{mark}] {r['label']} ({r['target']})\n      IP: {ip_s} | {timing} | {r['status']}")
+
+    best = next((r for r in results if r["ok"]), None)
+    print()
+    if best:
+        print(
+            f"Лучший узел: {best['label']} ({best['target']})\n"
+            f"  IP: {best['ip']} | задержка: {best['total_ms']} мс "
+            f"(DNS {best['dns_ms']} + Gate {best['gate_ms']})"
+        )
+        return 0
+    print("Подходящий узел не найден (ни один резолвер не дал HTTP 401 от Google).")
+    return 1
+
+
 def run_gui() -> int:
     try:
         import tkinter as tk
-        from tkinter import filedialog, scrolledtext
+        from tkinter import filedialog, scrolledtext, simpledialog
     except Exception:
         print("tkinter не найден — используйте CLI-команды.")
         print(__doc__)
@@ -873,14 +1283,31 @@ def run_gui() -> int:
             msg = save_custom_path(d)
             run_task(lambda: (print(msg + "\n"), cmd_status()))
 
+    def add_dns() -> None:
+        val = simpledialog.askstring(
+            "Добавить DNS-резолвер",
+            "DoH URL (https://...) или IP[:порт] (можно: Имя | адрес):",
+            parent=root,
+        )
+        if val and val.strip():
+            msg = save_custom_resolver(val)
+            run_task(lambda: (print(msg + "\n"), cmd_dns_rotate()))
+
     for label, fn, bg in [
         ("Статус", cmd_status, "#27272a"),
         ("Применить патч", cmd_apply, "#2563eb"),
         ("Откатить", cmd_revert, "#27272a"),
         ("Проверить сеть", cmd_verify, "#27272a"),
+        ("Подбор DNS", cmd_dns_rotate, "#27272a"),
         ("+ Папка", add_folder, "#27272a"),
+        ("+ DNS", add_dns, "#27272a"),
     ]:
-        cmd = fn if label == "+ Папка" else (lambda f=fn: run_task(f))
+        if label == "+ Папка":
+            cmd = add_folder
+        elif label == "+ DNS":
+            cmd = add_dns
+        else:
+            cmd = lambda f=fn: run_task(f)
         b = tk.Button(btns, text=label, command=cmd,
                       bg=bg, fg="#f4f4f5", activebackground="#3f3f46",
                       activeforeground="#ffffff", relief=tk.FLAT, padx=12, pady=6,
@@ -899,12 +1326,12 @@ def run_gui() -> int:
     return 0
 
 
-def _parse_extra_paths(argv: list[str]) -> list[Path]:
-    out: list[Path] = []
+def _parse_flag_values(argv: list[str], flag: str) -> list[str]:
+    out: list[str] = []
     i = 0
     while i < len(argv):
-        if argv[i] == "--path" and i + 1 < len(argv):
-            out.append(_clean_path(argv[i + 1]))
+        if argv[i] == flag and i + 1 < len(argv):
+            out.append(argv[i + 1])
             i += 2
         else:
             i += 1
@@ -915,7 +1342,8 @@ def main() -> int:
     if len(sys.argv) < 2 or sys.argv[1] in ("gui", "--gui"):
         return run_gui()
     cmd = sys.argv[1]
-    extra = _parse_extra_paths(sys.argv[2:])
+    extra = [_clean_path(p) for p in _parse_flag_values(sys.argv[2:], "--path")]
+    extra_dns = _parse_flag_values(sys.argv[2:], "--dns")
     if cmd == "status":
         return cmd_status(extra)
     if cmd == "apply":
@@ -924,9 +1352,15 @@ def main() -> int:
         return cmd_revert(extra)
     if cmd == "verify":
         return cmd_verify()
+    if cmd in ("dns", "dns-rotate"):
+        return cmd_dns_rotate(extra_dns)
     if cmd == "add-path" and len(sys.argv) >= 3:
         print(save_custom_path(sys.argv[2]))
         return 0
+    if cmd == "add-dns" and len(sys.argv) >= 3:
+        msg = save_custom_resolver(sys.argv[2])
+        print(msg)
+        return 1 if msg.startswith("ошибка:") else 0
     print(__doc__)
     return 2
 

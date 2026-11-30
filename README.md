@@ -33,6 +33,8 @@ python3 ag-unblock.py status    # состояние всех целей + DNS
 python3 ag-unblock.py apply     # наложить патчи (с бэкапами)
 python3 ag-unblock.py revert    # откатить к оригиналам
 python3 ag-unblock.py verify    # сетевая проверка доступности gate-хостов
+python3 ag-unblock.py dns       # ротация бесплатных и добавленных DNS-узлов (поиск лучшего)
+python3 ag-unblock.py add-dns "https://dns.example.com/dns-query"  # добавить свой резолвер
 ```
 
 ### Windows 10/11
@@ -52,6 +54,8 @@ python ag-unblock-win.py status
 python ag-unblock-win.py apply          # или apply --no-node, если не установлен Node.js
 python ag-unblock-win.py revert
 python ag-unblock-win.py verify
+python ag-unblock-win.py dns            # ротация бесплатных и добавленных DNS-узлов
+python ag-unblock-win.py add-dns "1.2.3.4"
 ```
 
 ## Что патчится
@@ -90,6 +94,8 @@ IDE и CLI используют один и тот же бэкенд (`language_
 
 - Бэкапы оригиналов сохраняются в `backup/`, имя = `<файл>.<sha1 пути>`.
 - Пользовательские папки/файлы можно добавить кнопкой **«+ Папка»** в GUI, командой `add-path "<путь>"` (сохраняется в `paths.txt`) или флагом `--path "<путь>"`.
+- Бесплатные DNS-узлы (Comss.one, Xbox-DNS, Malw.link, Cloudflare, Google, Quad9, AdGuard, Control D) встроены для подбора; свои DoH (`https://...`) или UDP (`ip[:порт]`) резолверы можно добавить кнопкой **«+ DNS»** в GUI, командой `add-dns "<адрес>"` (сохраняется в `resolvers.txt`, поддерживается формат `Имя | адрес`) или флагом `--dns "<адрес>"`.
+- Кнопка **«Подбор DNS»** (или команда `dns` / `dns-rotate`) выполняет ротацию по всем резолверам, проверяет TLS-сертификат Google и ответ gate-хоста (`HTTP 401`) и выбирает самый быстрый рабочий узел.
 - `verify` дополнительно проверяет `oauth2.googleapis.com`, внешний IPv4/IPv6 (утечка IPv6), реальную геолокацию Google (`policies.google.com`) и остатки локального редиректа `127.*`.
 - Патч слетает при обновлении Antigravity (приложение перезаписывает бинари).
   Лечится повторным запуском `apply`.
