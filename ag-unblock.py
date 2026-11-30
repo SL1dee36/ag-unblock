@@ -97,6 +97,16 @@ DEFAULT_JS_TARGETS = [
 BACKUP_DIR = Path(__file__).resolve().parent / "backup"
 PATHS_FILE = Path(__file__).resolve().parent / "paths.txt"
 MARKER = b"// UNLOCKED-BY-AG-UNBLOCK"
+_LEGACY_MARKERS = (
+    b'userTier: { id: "pro", description: "Pro" }',
+    b'userTier:{id:"pro",description:"Pro"}',
+)
+
+
+def _is_js_patched(data: bytes) -> bool:
+    return (not JS_RE_AUTH.search(data)) and (
+        MARKER in data or any(m in data for m in _LEGACY_MARKERS)
+    )
 
 GATE_HOSTS = [
     "daily-cloudcode-pa.googleapis.com",
@@ -387,7 +397,7 @@ def patch_js(p: Path) -> str:
     if not p.exists():
         return "нет файла"
     data = p.read_bytes()
-    if (not JS_RE_AUTH.search(data)) and MARKER in data:
+    if _is_js_patched(data):
         return "уже пропатчен"
     orig = data
     changed = []
@@ -600,7 +610,7 @@ def cmd_status(extra_paths: list[Path] | None = None) -> int:
         d = p.read_bytes()
         # Признак правки: в бандле больше нет исходной сигнатуры
         # (обработчик переписан) и есть маркер MARKER.
-        patched = (not JS_RE_AUTH.search(d)) and MARKER in d
+        patched = _is_js_patched(d)
         print(f"  {p}\n      -> {'ПРОПАТЧЕН' if patched else 'НЕ ПРОПАТЧЕН'}")
 
     print("\n=== Сеть: DNS-подмена gate-хостов (ничего не меняем) ===")
