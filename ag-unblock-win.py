@@ -27,7 +27,9 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -523,7 +525,7 @@ def _decode_chunked(raw_body: bytes) -> bytes:
     return bytes(out)
 
 
-def probe_gate(host: str, ip: str) -> str:
+def probe_gate_timed(host: str, ip: str) -> tuple[str, int]:
     body = b'{"metadata":{"pluginType":"ANTIGRAVITY","ideType":"IDE"}}'
     req = (
         f"POST /v1internal:loadCodeAssist HTTP/1.1\r\n"
@@ -533,6 +535,7 @@ def probe_gate(host: str, ip: str) -> str:
         f"Content-Length: {len(body)}\r\n"
         f"Connection: close\r\n\r\n"
     ).encode() + body
+    t0 = time.perf_counter()
     try:
         ctx = ssl.create_default_context()
         with socket.create_connection((ip, 443), timeout=15) as s:
@@ -544,18 +547,24 @@ def probe_gate(host: str, ip: str) -> str:
                     if not buf:
                         break
                     chunks.append(buf)
+        ms = int((time.perf_counter() - t0) * 1000)
         raw_bytes = b"".join(chunks)
         if b"\r\n\r\n" not in raw_bytes:
-            return raw_bytes.decode("utf-8", errors="replace")
+            return raw_bytes.decode("utf-8", errors="replace"), ms
         head_bytes, body_bytes = raw_bytes.split(b"\r\n\r\n", 1)
         head_text = head_bytes.decode("latin-1", errors="replace")
         status_line = head_text.splitlines()[0] if head_text else ""
         if "transfer-encoding: chunked" in head_text.lower():
             body_bytes = _decode_chunked(body_bytes)
         body_text = body_bytes.decode("utf-8", errors="replace")
-        return f"[{status_line}] {body_text}" if status_line else body_text
+        return (f"[{status_line}] {body_text}" if status_line else body_text), ms
     except Exception as e:
-        return f"ошибка запроса: {type(e).__name__}: {e}"
+        ms = int((time.perf_counter() - t0) * 1000)
+        return f"ошибка запроса: {type(e).__name__}: {e}", ms
+
+
+def probe_gate(host: str, ip: str) -> str:
+    return probe_gate_timed(host, ip)[0]
 
 
 def is_direct_google_ip(ip: str) -> bool:
@@ -767,13 +776,39 @@ def cmd_verify() -> int:
     print("\n=== Ответ сервера (401 = запрос дошёл до Google) ===")
     h = "daily-cloudcode-pa.googleapis.com"
     if daily_ip and not daily_ip.startswith("127."):
-        resp = probe_gate(h, daily_ip)
-        print(f"  {h}: {resp[:220]}")
+        resp, ms = probe_gate_timed(h, daily_ip)
+        print(f"  {h} ({ms} мс): {resp[:220]}")
         if "UNAUTHENTICATED" not in resp and '"code": 401' not in resp:
             print("      ВНИМАНИЕ: не 401")
             ok = False
     print("\nИтог:", "ОК" if ok else "есть проблемы")
     return 0 if ok else 1
+
+
+def _bypass_summary() -> tuple[str, str, str]:
+    bins = [p for p in find_bin_targets() if p.is_file()]
+    jss = [p for p in find_js_targets() if p.is_file()]
+    bins_ok = bool(bins) and all(
+        (d := p.read_bytes()).count(NEW) > 0 and d.count(OLD) == 0 for p in bins
+    )
+    jss_ok = (not jss) or all(_is_js_patched(p.read_bytes()) for p in jss)
+    local_ok = bins_ok and jss_ok
+
+    ips = resolve("daily-cloudcode-pa.googleapis.com")
+    ts = datetime.now().strftime("%H:%M:%S")
+    if not ips or ips[0].startswith("127."):
+        gate_ok = False
+        last_resp = f"Последний ответ: {ts} (нет DNS)"
+    else:
+        resp, ms = probe_gate_timed("daily-cloudcode-pa.googleapis.com", ips[0])
+        gate_ok = "UNAUTHENTICATED" in resp or '"code": 401' in resp
+        last_resp = f"Последний ответ: {ts} ({ms} мс)" if gate_ok else f"Последний ответ: {ts} (ошибка, {ms} мс)"
+
+    if local_ok and gate_ok:
+        return "ok", "Обход: работает", last_resp
+    if local_ok or gate_ok:
+        return "partial", "Обход: частично", last_resp
+    return "off", "Обход: не работает", last_resp
 
 
 def _set_win_dark_titlebar(hwnd: int, dark: bool) -> None:
@@ -793,7 +828,7 @@ def run_gui() -> int:
         from PySide6.QtGui import QAction, QFont, QGuiApplication, QIcon, QPainter, QPixmap
         from PySide6.QtSvg import QSvgRenderer
         from PySide6.QtWidgets import (
-            QApplication, QCheckBox, QFileDialog, QHBoxLayout, QMenu,
+            QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QMenu,
             QPlainTextEdit, QPushButton, QSystemTrayIcon, QVBoxLayout, QWidget,
         )
     except Exception:
@@ -851,6 +886,7 @@ def run_gui() -> int:
 
     class _TaskBridge(QObject):
         finished = Signal(str)
+        status_updated = Signal(str, str, str)
 
     force_quit = False
     has_tray = QSystemTrayIcon.isSystemTrayAvailable()
@@ -882,6 +918,18 @@ def run_gui() -> int:
     log.setReadOnly(True)
     log.setFont(QFont("Consolas", 9))
     root_layout.addWidget(log, 1)
+
+    status_layout = QHBoxLayout()
+    status_layout.setSpacing(6)
+    status_dot = QLabel("●")
+    status_dot.setStyleSheet("color: #eab308;")
+    bypass_lbl = QLabel("Обход: проверка...")
+    resp_lbl = QLabel("Последний ответ: —")
+    status_layout.addWidget(status_dot)
+    status_layout.addWidget(bypass_lbl)
+    status_layout.addStretch(1)
+    status_layout.addWidget(resp_lbl)
+    root_layout.addLayout(status_layout)
 
     skip_node_cb = QCheckBox("Без Node.js")
     skip_node_cb.setChecked(False)
@@ -981,7 +1029,17 @@ def run_gui() -> int:
         for b in action_buttons:
             b.setEnabled(True)
 
+    def on_status_updated(state: str, bypass_text: str, last_resp_text: str) -> None:
+        if closing:
+            return
+        dot_color = {"ok": "#22c55e", "partial": "#eab308"}.get(state, "#ef4444")
+        status_dot.setStyleSheet(f"color: {dot_color};")
+        bypass_lbl.setText(bypass_text)
+        resp_lbl.setText(last_resp_text)
+        tray.setToolTip(f"ag-unblock — {bypass_text} | {last_resp_text}")
+
     bridge.finished.connect(on_done)
+    bridge.status_updated.connect(on_status_updated)
 
     def run_task(fn) -> None:
         if closing:
@@ -1003,6 +1061,12 @@ def run_gui() -> int:
                 stderr_proxy.set_target(None)
             if not closing:
                 bridge.finished.emit(buf.getvalue())
+                try:
+                    state, bypass_text, last_resp_text = _bypass_summary()
+                    if not closing:
+                        bridge.status_updated.emit(state, bypass_text, last_resp_text)
+                except Exception:
+                    pass
 
         threading.Thread(target=worker, daemon=True).start()
 
