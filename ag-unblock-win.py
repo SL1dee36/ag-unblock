@@ -19,6 +19,7 @@ ag-unblock-win — порт ag-unblock под Windows 10.
 
 import hashlib
 import io
+import mmap
 import os
 import re
 import shutil
@@ -29,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -217,16 +219,78 @@ def write_atomic(p: Path, data: bytes) -> None:
 
 # --- бинари ----------------------------------------------------------------
 
+_file_patch_cache: dict[Path, tuple[int, int, bool]] = {}
+_file_cache_lock = threading.Lock()
+
+
+def _mmap_count(mm: mmap.mmap, needle: bytes) -> int:
+    cnt = 0
+    pos = 0
+    step = len(needle)
+    while True:
+        pos = mm.find(needle, pos)
+        if pos == -1:
+            return cnt
+        cnt += 1
+        pos += step
+
+
+def _count_bin_markers(p: Path) -> tuple[int, int]:
+    with p.open("rb") as f:
+        if os.fstat(f.fileno()).st_size == 0:
+            return 0, 0
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            return _mmap_count(mm, OLD), _mmap_count(mm, NEW)
+
+
+def _is_bin_patched(p: Path) -> bool:
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    key = p.resolve()
+    with _file_cache_lock:
+        cached = _file_patch_cache.get(key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    try:
+        n_old, n_new = _count_bin_markers(p)
+        ok = n_new > 0 and n_old == 0
+    except OSError:
+        return False
+    with _file_cache_lock:
+        _file_patch_cache[key] = (st.st_mtime_ns, st.st_size, ok)
+    return ok
+
+
+def _is_js_file_patched(p: Path) -> bool:
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    key = p.resolve()
+    with _file_cache_lock:
+        cached = _file_patch_cache.get(key)
+        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+    try:
+        ok = _is_js_patched(p.read_bytes())
+    except OSError:
+        return False
+    with _file_cache_lock:
+        _file_patch_cache[key] = (st.st_mtime_ns, st.st_size, ok)
+    return ok
+
+
 def patch_binary(p: Path) -> str:
     if not p.exists():
         return "нет файла"
-    data = p.read_bytes()
-    n_old = data.count(OLD)
-    n_new = data.count(NEW)
+    n_old, n_new = _count_bin_markers(p)
     if n_new and not n_old:
         return f"уже пропатчен ({n_new} вхожд.)"
     if not n_old:
         return "литерал не найден - нечего патчить"
+    data = p.read_bytes()
     try:
         backup(p)
         write_atomic(p, data.replace(OLD, NEW))
@@ -645,9 +709,7 @@ def cmd_status(extra_paths: list[Path] | None = None) -> int:
         if not p.exists():
             print(f"  {p}\n      нет файла")
             continue
-        d = p.read_bytes()
-        n_old = d.count(OLD)
-        n_new = d.count(NEW)
+        n_old, n_new = _count_bin_markers(p)
         ok = n_new and not n_old
         print(f"  {p}\n"
               f"      ineligible={n_old}  inexigible={n_new}"
@@ -705,13 +767,30 @@ def cmd_revert(extra_paths: list[Path] | None = None) -> int:
     return 0 if ok else 1
 
 
+def _verify_host(h: str) -> tuple[str, list[str], list[str], str | None]:
+    ips = resolve(h)
+    ips6 = resolve(h, socket.AF_INET6)
+    target = ips[0] if ips else (ips6[0] if ips6 else None)
+    info = cert_info(h, target) if target and not target.startswith("127.") else None
+    return h, ips, ips6, info
+
+
 def cmd_verify() -> int:
     ok = True
     daily_ip = ""
+    hosts = GATE_HOSTS + [AUTH_HOST]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        host_futs = [pool.submit(_verify_host, h) for h in hosts]
+        cf4_fut = pool.submit(cf_trace, socket.AF_INET)
+        cf6_fut = pool.submit(cf_trace, socket.AF_INET6)
+        geo_fut = pool.submit(google_geo_country)
+        host_results = [f.result() for f in host_futs]
+        cf4 = cf4_fut.result()
+        cf6 = cf6_fut.result()
+        g_country = geo_fut.result()
+
     print("=== DNS-подмена + TLS ===")
-    for h in GATE_HOSTS + [AUTH_HOST]:
-        ips = resolve(h)
-        ips6 = resolve(h, socket.AF_INET6)
+    for h, ips, ips6, info in host_results:
         if not ips and not ips6:
             print(f"  {h}: НЕ РАЗРЕШАЕТСЯ")
             ok = False
@@ -723,7 +802,7 @@ def cmd_verify() -> int:
                 ok = False
         if not ips:
             ip6 = ips6[0]
-            info6 = cert_info(h, ip6)
+            info6 = info or ""
             print(f"  {h}\n      {ip6}\n      сертификат: {info6}")
             if "Google" not in info6:
                 print("      ВНИМАНИЕ: сертификат не Google")
@@ -738,17 +817,15 @@ def cmd_verify() -> int:
             print(f"  {h}\n      {ip}\n      ВНИМАНИЕ: локальный редирект (остатки AG Unlocker / NRPT / hosts)")
             ok = False
             continue
-        info = cert_info(h, ip)
-        print(f"  {h}\n      {ip}\n      сертификат: {info}")
-        if "Google" not in info:
+        info_s = info or ""
+        print(f"  {h}\n      {ip}\n      сертификат: {info_s}")
+        if "Google" not in info_s:
             print("      ВНИМАНИЕ: сертификат не Google")
-            if "timeout" in info.lower() or "timed out" in info.lower() or "10060" in info:
+            if "timeout" in info_s.lower() or "timed out" in info_s.lower() or "10060" in info_s:
                 print("      ПОДСКАЗКА: таймаут TLS handshake — проверьте TUN/MTU (в Happ: Sing-box вместо Xray TUN) или DPI/корп. VPN")
             ok = False
 
     print("\n=== Внешний IP и геолокация Google ===")
-    cf4 = cf_trace(socket.AF_INET)
-    cf6 = cf_trace(socket.AF_INET6)
     loc4 = (cf4 or {}).get("loc", "")
     loc6 = (cf6 or {}).get("loc", "")
     if cf4:
@@ -760,7 +837,6 @@ def cmd_verify() -> int:
     else:
         print("  IPv6 (Cloudflare): нет / не используется")
 
-    g_country = google_geo_country()
     print(f"  Геолокация Google: {g_country if g_country else 'не удалось определить'}")
 
     if daily_ip and is_direct_google_ip(daily_ip) and loc4.upper() in BLOCKED_COUNTRIES:
@@ -785,30 +861,115 @@ def cmd_verify() -> int:
     return 0 if ok else 1
 
 
+def _last_model_response_time() -> str | None:
+    ag_dir = Path.home() / ".gemini" / "antigravity"
+    latest_mtime = 0.0
+    conv_dir = ag_dir / "conversations"
+    try:
+        if conv_dir.is_dir():
+            with os.scandir(conv_dir) as it:
+                for entry in it:
+                    try:
+                        mt = entry.stat().st_mtime
+                        if mt > latest_mtime:
+                            latest_mtime = mt
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    for extra in (ag_dir / "conversation_summaries.db-wal", ag_dir / "conversation_summaries.db"):
+        try:
+            if extra.is_file():
+                mt = extra.stat().st_mtime
+                if mt > latest_mtime:
+                    latest_mtime = mt
+        except OSError:
+            pass
+    if latest_mtime <= 0:
+        return None
+    dt = datetime.fromtimestamp(latest_mtime)
+    if dt.date() == datetime.now().date():
+        return dt.strftime("%H:%M:%S")
+    return dt.strftime("%d.%m %H:%M")
+
+
 def _bypass_summary() -> tuple[str, str, str]:
     bins = [p for p in find_bin_targets() if p.is_file()]
     jss = [p for p in find_js_targets() if p.is_file()]
-    bins_ok = bool(bins) and all(
-        (d := p.read_bytes()).count(NEW) > 0 and d.count(OLD) == 0 for p in bins
-    )
-    jss_ok = (not jss) or all(_is_js_patched(p.read_bytes()) for p in jss)
+    bins_ok = bool(bins) and all(_is_bin_patched(p) for p in bins)
+    jss_ok = (not jss) or all(_is_js_file_patched(p) for p in jss)
     local_ok = bins_ok and jss_ok
 
     ips = resolve("daily-cloudcode-pa.googleapis.com")
-    ts = datetime.now().strftime("%H:%M:%S")
+    ms = 0
     if not ips or ips[0].startswith("127."):
         gate_ok = False
-        last_resp = f"Последний ответ: {ts} (нет DNS)"
     else:
         resp, ms = probe_gate_timed("daily-cloudcode-pa.googleapis.com", ips[0])
         gate_ok = "UNAUTHENTICATED" in resp or '"code": 401' in resp
-        last_resp = f"Последний ответ: {ts} ({ms} мс)" if gate_ok else f"Последний ответ: {ts} (ошибка, {ms} мс)"
+
+    model_ts = _last_model_response_time()
+    if model_ts:
+        last_resp = f"Ответ модели: {model_ts}"
+    elif gate_ok:
+        last_resp = f"Гейт: {datetime.now().strftime('%H:%M:%S')} ({ms} мс)"
+    else:
+        last_resp = "Ответ модели: —"
 
     if local_ok and gate_ok:
-        return "ok", "Обход: работает", last_resp
+        return "ok", f"Обход: работает ({ms} мс)", last_resp
     if local_ok or gate_ok:
         return "partial", "Обход: частично", last_resp
     return "off", "Обход: не работает", last_resp
+
+
+def _detach_console() -> None:
+    if os.name != "nt":
+        return
+    try:
+        if sys.stdout is not None and sys.stdout.isatty():
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            if k32.GetConsoleWindow():
+                k32.FreeConsole()
+    except Exception:
+        pass
+
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_NAME = "ag-unblock"
+
+
+def _autostart_cmd() -> str:
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    runner = pythonw if pythonw.is_file() else exe
+    return f'"{runner}" "{Path(__file__).resolve()}"'
+
+
+def _is_autostart_enabled() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_READ) as k:
+            winreg.QueryValueEx(k, _RUN_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def _set_autostart(enabled: bool) -> None:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, _RUN_NAME, 0, winreg.REG_SZ, _autostart_cmd())
+            else:
+                try:
+                    winreg.DeleteValue(k, _RUN_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        pass
 
 
 def _set_win_dark_titlebar(hwnd: int, dark: bool) -> None:
@@ -836,6 +997,7 @@ def run_gui() -> int:
         print(__doc__)
         return 2
 
+    _detach_console()
     app = QApplication.instance() or QApplication(sys.argv[:1])
 
     def _make_svg_icon(color: str) -> QIcon:
@@ -937,6 +1099,8 @@ def run_gui() -> int:
     action_buttons: list[QPushButton] = []
     bridge = _TaskBridge()
     closing = False
+    busy_lock = threading.Lock()
+    is_busy = False
 
     tray = QSystemTrayIcon(win)
     tray.setToolTip("ag-unblock")
@@ -1042,13 +1206,19 @@ def run_gui() -> int:
     bridge.status_updated.connect(on_status_updated)
 
     def run_task(fn) -> None:
+        nonlocal is_busy
         if closing:
             return
+        with busy_lock:
+            if is_busy:
+                return
+            is_busy = True
         for b in action_buttons:
             b.setEnabled(False)
         log.setPlainText("Выполняется...\n")
 
         def worker() -> None:
+            nonlocal is_busy
             buf = io.StringIO()
             stdout_proxy.set_target(buf)
             stderr_proxy.set_target(buf)
@@ -1067,6 +1237,31 @@ def run_gui() -> int:
                         bridge.status_updated.emit(state, bypass_text, last_resp_text)
                 except Exception:
                     pass
+            with busy_lock:
+                is_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refresh_status_only() -> None:
+        nonlocal is_busy
+        if closing:
+            return
+        with busy_lock:
+            if is_busy:
+                return
+            is_busy = True
+
+        def worker() -> None:
+            nonlocal is_busy
+            try:
+                state, bypass_text, last_resp_text = _bypass_summary()
+                if not closing:
+                    bridge.status_updated.emit(state, bypass_text, last_resp_text)
+            except Exception:
+                pass
+            finally:
+                with busy_lock:
+                    is_busy = False
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1115,12 +1310,18 @@ def run_gui() -> int:
     act_status.triggered.connect(lambda: run_task(cmd_status))
     act_apply = QAction("Применить", tray_menu)
     act_apply.triggered.connect(lambda: run_task(lambda: cmd_apply(skip_node=skip_node_cb.isChecked())))
+    act_autostart = QAction("Автозапуск с Windows", tray_menu)
+    act_autostart.setCheckable(True)
+    act_autostart.setChecked(_is_autostart_enabled())
+    act_autostart.toggled.connect(_set_autostart)
     act_quit = QAction("Выход", tray_menu)
     act_quit.triggered.connect(quit_app)
 
     tray_menu.addAction(act_open)
     tray_menu.addAction(act_status)
     tray_menu.addAction(act_apply)
+    tray_menu.addSeparator()
+    tray_menu.addAction(act_autostart)
     tray_menu.addSeparator()
     tray_menu.addAction(act_quit)
     tray.setContextMenu(tray_menu)
@@ -1137,9 +1338,14 @@ def run_gui() -> int:
 
     tray.activated.connect(on_tray_activated)
 
+    poll_timer = QTimer(win)
+    poll_timer.setInterval(60_000)
+    poll_timer.timeout.connect(refresh_status_only)
+
     def on_about_to_quit() -> None:
         nonlocal closing
         closing = True
+        poll_timer.stop()
         tray.hide()
 
     app.aboutToQuit.connect(on_about_to_quit)
@@ -1153,6 +1359,7 @@ def run_gui() -> int:
     orig_stdout, orig_stderr = sys.stdout, sys.stderr
     sys.stdout, sys.stderr = stdout_proxy, stderr_proxy
     try:
+        poll_timer.start()
         QTimer.singleShot(50, lambda: run_task(cmd_status))
         return app.exec()
     finally:

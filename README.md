@@ -35,11 +35,19 @@ python3 ag-unblock.py revert    # откатить к оригиналам
 python3 ag-unblock.py verify    # сетевая проверка доступности gate-хостов
 ```
 
-### Windows 10
+### Windows 10/11
+
+Для запуска GUI на Windows установите `PySide6`:
+
+```powershell
+pip install -r requirements.txt
+# или: pip install PySide6
+```
 
 Перед `apply` / `revert` закройте Antigravity / Antigravity IDE / `agy.exe`, иначе Windows заблокирует перезапись файлов.
 
 ```powershell
+pythonw ag-unblock-win.py               # открыть GUI без окна консоли (сворачивается в трей)
 python ag-unblock-win.py status
 python ag-unblock-win.py apply          # или apply --no-node, если не установлен Node.js
 python ag-unblock-win.py revert
