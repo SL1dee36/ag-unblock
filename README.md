@@ -39,7 +39,7 @@ python3 ag-unblock.py clear-root                                # сбросит
 python3 ag-unblock.py add-path "/path/to/folder_or_file"        # добавить доп. папку/файл (paths.txt)
 python3 ag-unblock.py verify [--no-dns]                         # сетевая проверка доступности gate-хостов
 python3 ag-unblock.py dns [--dns <адрес>]                       # ротация DNS-узлов (алиас: dns-rotate)
-python3 ag-unblock.py add-dns "https://dns.example.com/dns-query"  # добавить свой резолвер (resolvers.txt)
+python3 ag-unblock.py add-dns "https://dns.exmp.com/dns-query"  # добавить свой резолвер (resolvers.txt)
 ```
 
 ### Windows 10/11
