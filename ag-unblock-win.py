@@ -11,18 +11,22 @@ ag-unblock-win — порт ag-unblock под Windows 10.
    проверяется командой verify (DNS через системный резолвер Windows + TLS + 401 от Google).
 
 Команды:
-  status [--no-dns]   - состояние целей и DNS
-  apply [--no-node]   - наложить патчи (--no-node пропускает node --check, если node не установлен)
-  revert [--target X] - откатить всё или выборочно цели, совпадающие с X (можно несколько --target)
-  verify [--no-dns]   - проверка DNS-подмены, TLS-сертификата Google и ответа gate-хоста
-  dns / dns-rotate    - ротация бесплатных и добавленных DNS-узлов для поиска лучшего
-  add-dns <резолвер>  - добавить DNS-резолвер (DoH URL https://... или IP[:порт])
+  status [--no-dns] [--root DIR]          - состояние целей и DNS
+  apply [--no-node] [--restart] [--root]  - наложить патчи (--no-node пропускает node --check)
+  revert [--target X] [--restart]         - откатить всё или выборочно цели, совпадающие с X
+  auto [--interval N] [--restart]         - режим автоматического патчинга (следит за обновлениями)
+  restart [--root DIR]                    - перезапустить Antigravity / Antigravity IDE
+  set-root <папка> / clear-root           - задать или сбросить корень программы
+  verify [--no-dns]                       - проверка DNS-подмены, TLS-сертификата Google и ответа gate-хоста
+  dns / dns-rotate                        - ротация бесплатных и добавленных DNS-узлов для поиска лучшего
+  add-dns <резолвер>                      - добавить DNS-резолвер (DoH URL https://... или IP[:порт])
 """
 
 import base64
 import hashlib
 import io
 import ipaddress
+import json
 import mmap
 import os
 import random
@@ -67,7 +71,28 @@ JS_RE_AUTH = re.compile(
 BACKUP_DIR = Path(__file__).resolve().parent / "backup"
 PATHS_FILE = Path(__file__).resolve().parent / "paths.txt"
 RESOLVERS_FILE = Path(__file__).resolve().parent / "resolvers.txt"
+SETTINGS_FILE = Path(__file__).resolve().parent / "settings.json"
 MARKER = b"// UNLOCKED-BY-AG-UNBLOCK"
+
+DEFAULT_SETTINGS: dict = {
+    "app_root": "",
+    "skip_node": False,
+    "no_dns": False,
+    "auto_patch": False,
+    "auto_patch_interval": 30,
+    "auto_restart": False,
+    "restart_cmd": "",
+}
+
+_SCAN_SKIP_DIRS = {
+    ".git", "__pycache__", "backup", "cache", "gpucache", "code cache",
+    "cacheddata", "logs", "crashpad", "dictionaries", "locales",
+    "dawncache", "dawngraphitecache", "dawnwebgpucache", "service worker",
+    "blob_storage", "indexeddb", "local storage", "session storage",
+    "webstorage", "node_modules", "swiftshader", "vulkan",
+}
+_SCAN_ALLOW_DOT_DIRS = {".gemini", ".local"}
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _LEGACY_MARKERS = (
     b'userTier: { id: "pro", description: "Pro" }',
     b'userTier:{id:"pro",description:"Pro"}',
@@ -109,6 +134,122 @@ def _clean_path(raw: str) -> Path:
     return Path(raw.strip().strip('"').strip("'")).expanduser()
 
 
+def load_settings() -> dict:
+    cfg = dict(DEFAULT_SETTINGS)
+    if SETTINGS_FILE.is_file():
+        try:
+            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg.update(raw)
+        except Exception:
+            pass
+    try:
+        interval = int(cfg.get("auto_patch_interval", 30))
+    except (TypeError, ValueError):
+        interval = 30
+    cfg["auto_patch_interval"] = max(5, min(3600, interval))
+    cfg["app_root"] = str(cfg.get("app_root") or "").strip()
+    cfg["restart_cmd"] = str(cfg.get("restart_cmd") or "").strip()
+    cfg["skip_node"] = bool(cfg.get("skip_node", False))
+    cfg["no_dns"] = bool(cfg.get("no_dns", False))
+    cfg["auto_patch"] = bool(cfg.get("auto_patch", False))
+    cfg["auto_restart"] = bool(cfg.get("auto_restart", False))
+    return cfg
+
+
+def save_settings(cfg: dict) -> dict:
+    merged = load_settings()
+    merged.update(cfg)
+    try:
+        interval = int(merged.get("auto_patch_interval", 30))
+    except (TypeError, ValueError):
+        interval = 30
+    merged["auto_patch_interval"] = max(5, min(3600, interval))
+    merged["app_root"] = str(merged.get("app_root") or "").strip()
+    merged["restart_cmd"] = str(merged.get("restart_cmd") or "").strip()
+    merged["skip_node"] = bool(merged.get("skip_node", False))
+    merged["no_dns"] = bool(merged.get("no_dns", False))
+    merged["auto_patch"] = bool(merged.get("auto_patch", False))
+    merged["auto_restart"] = bool(merged.get("auto_restart", False))
+    SETTINGS_FILE.write_text(
+        json.dumps(merged, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return merged
+
+
+def get_app_root(override: Path | None = None) -> Path | None:
+    if override is not None:
+        return override
+    raw = load_settings().get("app_root", "")
+    return _clean_path(raw) if raw else None
+
+
+def _is_canonical_main_js(p: Path) -> bool:
+    parts = [part.lower() for part in p.parts[-4:]]
+    return len(parts) >= 4 and parts == ["resources", "app", "out", "main.js"]
+
+
+def _is_antigravity_main_js(p: Path) -> bool:
+    if _is_canonical_main_js(p):
+        return True
+    try:
+        if p.stat().st_size < 4096:
+            return False
+        data = p.read_bytes()
+        return bool(JS_RE_AUTH.search(data) or _is_js_patched(data))
+    except OSError:
+        return False
+
+
+def scan_program_root(root: Path, max_depth: int = 8) -> tuple[list[Path], list[Path]]:
+    bins: list[Path] = []
+    jss: list[Path] = []
+    if not root.exists():
+        return bins, jss
+    if root.is_file():
+        if root.suffix.lower() == ".js":
+            jss.append(root)
+        else:
+            bins.append(root)
+        return bins, jss
+
+    base_depth = len(root.parts)
+    for cur_dir, dirnames, filenames in os.walk(root):
+        cur_path = Path(cur_dir)
+        depth = len(cur_path.parts) - base_depth
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d.lower() not in _SCAN_SKIP_DIRS
+                and (not d.startswith(".") or d.lower() in _SCAN_ALLOW_DOT_DIRS)
+            )
+        for fn in sorted(filenames):
+            low = fn.lower()
+            fpath = cur_path / fn
+            if low == "agy.exe" or (low.startswith("language_server") and low.endswith(".exe")):
+                bins.append(fpath)
+            elif low == "main.js":
+                if _is_antigravity_main_js(fpath):
+                    jss.append(fpath)
+    return _dedup(bins), _dedup(jss)
+
+
+def set_app_root(raw: str) -> str:
+    s = raw.strip().strip('"').strip("'")
+    if not s:
+        save_settings({"app_root": ""})
+        return "корень программы сброшен (включён автопоиск)"
+    p = _clean_path(s)
+    if not p.is_dir():
+        return f"ошибка: папка не найдена: {p}"
+    save_settings({"app_root": str(p)})
+    bins, jss = scan_program_root(p)
+    return f"корень программы установлен: {p} (найдено бинарей: {len(bins)}, JS: {len(jss)})"
+
+
 def load_saved_paths() -> list[Path]:
     if not PATHS_FILE.is_file():
         return []
@@ -121,25 +262,7 @@ def load_saved_paths() -> list[Path]:
 
 
 def expand_custom_path(p: Path) -> tuple[list[Path], list[Path]]:
-    bins: list[Path] = []
-    jss: list[Path] = []
-    if p.is_file():
-        if p.suffix.lower() == ".js":
-            jss.append(p)
-        else:
-            bins.append(p)
-        return bins, jss
-    if p.is_dir():
-        for sub in (p / "resources" / "bin", p / "resources" / "app" / "extensions" / "antigravity" / "bin", p / "bin", p):
-            if sub.is_dir():
-                for pat in ("language_server*.exe", "agy.exe"):
-                    for f in sorted(sub.glob(pat)):
-                        if f.is_file():
-                            bins.append(f)
-        main_js = p / "resources" / "app" / "out" / "main.js"
-        if main_js.is_file():
-            jss.append(main_js)
-    return bins, jss
+    return scan_program_root(p)
 
 
 def save_custom_path(raw: str) -> str:
@@ -180,43 +303,59 @@ def _dedup(paths: list[Path]) -> list[Path]:
     return out
 
 
-def find_bin_targets(extra_paths: list[Path] | None = None) -> list[Path]:
-    home = Path.home()
-    candidates: list[Path] = [
-        home / ".gemini" / "bin" / "agy.exe",
-        home / ".local" / "bin" / "agy.exe",
-        home / ".gemini" / "antigravity" / "bin" / "language_server.exe",
-        home / ".gemini" / "antigravity" / "bin" / "language_server_windows_x64.exe",
-    ]
-    for root in _win_roots():
-        candidates.append(root / "agy.exe")
-        for sub in (
-            root / "resources" / "bin",
-            root / "resources" / "app" / "extensions" / "antigravity" / "bin",
-        ):
-            if sub.is_dir():
-                candidates.extend(sorted(sub.glob("language_server*.exe")))
-            else:
-                candidates.append(sub / "language_server_windows_x64.exe")
-    which_agy = shutil.which("agy.exe")
-    if which_agy and Path(which_agy).suffix.lower() == ".exe":
-        candidates.append(Path(which_agy))
+def find_bin_targets(extra_paths: list[Path] | None = None, app_root: Path | None = None) -> list[Path]:
+    root = get_app_root(app_root)
+    candidates: list[Path] = []
+    if root is not None:
+        rb, _ = scan_program_root(root)
+        candidates.extend(rb)
+    else:
+        home = Path.home()
+        candidates.extend([
+            home / ".gemini" / "bin" / "agy.exe",
+            home / ".local" / "bin" / "agy.exe",
+            home / ".gemini" / "antigravity" / "bin" / "language_server.exe",
+            home / ".gemini" / "antigravity" / "bin" / "language_server_windows_x64.exe",
+        ])
+        for wroot in _win_roots():
+            candidates.append(wroot / "agy.exe")
+            for sub in (
+                wroot / "resources" / "bin",
+                wroot / "resources" / "app" / "extensions" / "antigravity" / "bin",
+            ):
+                if sub.is_dir():
+                    candidates.extend(sorted(sub.glob("language_server*.exe")))
+                else:
+                    candidates.append(sub / "language_server_windows_x64.exe")
+        which_agy = shutil.which("agy.exe")
+        if which_agy and Path(which_agy).suffix.lower() == ".exe":
+            candidates.append(Path(which_agy))
 
     for cp in load_saved_paths() + (extra_paths or []):
         cb, _ = expand_custom_path(cp)
         candidates.extend(cb)
 
     existing = [p for p in _dedup(candidates) if p.is_file()]
-    return existing if existing else _dedup(candidates[:4])
+    if existing:
+        return existing
+    return [] if root is not None else _dedup(candidates[:4])
 
 
-def find_js_targets(extra_paths: list[Path] | None = None) -> list[Path]:
-    candidates = [r / "resources" / "app" / "out" / "main.js" for r in _win_roots()]
+def find_js_targets(extra_paths: list[Path] | None = None, app_root: Path | None = None) -> list[Path]:
+    root = get_app_root(app_root)
+    candidates: list[Path] = []
+    if root is not None:
+        _, rj = scan_program_root(root)
+        candidates.extend(rj)
+    else:
+        candidates.extend(r / "resources" / "app" / "out" / "main.js" for r in _win_roots())
     for cp in load_saved_paths() + (extra_paths or []):
         _, cj = expand_custom_path(cp)
         candidates.extend(cj)
     existing = [p for p in _dedup(candidates) if p.is_file()]
-    return existing if existing else _dedup(candidates[:2])
+    if existing:
+        return existing
+    return [] if root is not None else _dedup(candidates[:2])
 
 
 # --- бэкапы и атомарная запись ---------------------------------------------
@@ -225,9 +364,13 @@ def backup_key(p: Path) -> str:
     return hashlib.sha1(str(p.resolve()).lower().encode()).hexdigest()[:12]
 
 
+def backup_path(p: Path) -> Path:
+    return BACKUP_DIR / f"{p.name}.{backup_key(p)}"
+
+
 def backup(p: Path) -> Path:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    dst = BACKUP_DIR / f"{p.name}.{backup_key(p)}"
+    dst = backup_path(p)
     shutil.copy2(p, dst)
     return dst
 
@@ -1029,11 +1172,286 @@ def rotate_dns_resolvers(
     return results
 
 
+# --- перезапуск Antigravity (Windows) и автопатчинг ------------------------
+
+_IGNORED_PROCESS_NAMES = {
+    "python.exe", "pythonw.exe", "py.exe", "cmd.exe",
+    "powershell.exe", "pwsh.exe", "conhost.exe", "wt.exe",
+}
+_NON_GUI_EXE_PREFIXES = (
+    "language_server", "crashpad", "unins", "uninstall", "update", "squirrel", "elevate", "setup",
+)
+
+
+def _is_gui_app_exe(exe_path: Path) -> bool:
+    low = exe_path.name.lower()
+    if not low.endswith(".exe") or low == "agy.exe":
+        return False
+    if any(low.startswith(pref) for pref in _NON_GUI_EXE_PREFIXES):
+        return False
+    if low.startswith("ag-unblock"):
+        return False
+    return True
+
+
+def _discover_launch_executables(app_root: Path | None = None) -> list[Path]:
+    cfg = load_settings()
+    custom_cmd = cfg.get("restart_cmd", "")
+    if custom_cmd:
+        cp = _clean_path(custom_cmd)
+        if cp.is_file():
+            return [cp]
+
+    root = get_app_root(app_root)
+    search_roots = [root] if root is not None else [r for r in _win_roots() if r.is_dir()]
+    preferred_names = ("antigravity.exe", "antigravity ide.exe")
+    found: list[Path] = []
+    fallback: list[Path] = []
+
+    for r in search_roots:
+        if not r or not r.is_dir():
+            continue
+        scan_dirs = [r]
+        try:
+            for sub in sorted(r.iterdir()):
+                if sub.is_dir() and sub.name.lower().startswith(("app-", "antigravity")):
+                    scan_dirs.append(sub)
+        except OSError:
+            pass
+        for d in scan_dirs:
+            try:
+                for entry in sorted(d.iterdir()):
+                    if not entry.is_file() or entry.suffix.lower() != ".exe":
+                        continue
+                    low = entry.name.lower()
+                    if low in preferred_names:
+                        found.append(entry)
+                    elif "antigravity" in low and _is_gui_app_exe(entry):
+                        fallback.append(entry)
+            except OSError:
+                pass
+
+    return _dedup(found if found else fallback)
+
+
+def _query_running_target_processes(
+    app_root: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> list[dict]:
+    if os.name != "nt":
+        return []
+    ps_cmd = (
+        "Get-CimInstance Win32_Process | "
+        "Select-Object ProcessId, Name, ExecutablePath | ConvertTo-Json -Compress"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return []
+        raw = json.loads(r.stdout)
+    except Exception:
+        return []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+
+    root = get_app_root(app_root)
+    root_prefix = ""
+    if root is not None:
+        try:
+            root_prefix = str(root.resolve()).lower().rstrip("\\/") + "\\"
+        except OSError:
+            root_prefix = str(root).lower().rstrip("\\/") + "\\"
+
+    target_exe_set: set[str] = set()
+    for p in find_bin_targets(extra_paths, app_root=app_root):
+        try:
+            target_exe_set.add(str(p.resolve()).lower())
+        except OSError:
+            target_exe_set.add(str(p).lower())
+    cfg_restart = load_settings().get("restart_cmd", "")
+    if cfg_restart:
+        try:
+            target_exe_set.add(str(_clean_path(cfg_restart).resolve()).lower())
+        except OSError:
+            target_exe_set.add(str(_clean_path(cfg_restart)).lower())
+
+    my_pid = os.getpid()
+    matched: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("ProcessId")
+        name = str(item.get("Name") or "")
+        exe = str(item.get("ExecutablePath") or "")
+        if not isinstance(pid, int) or pid == my_pid:
+            continue
+        low_name = name.lower()
+        if low_name in _IGNORED_PROCESS_NAMES:
+            continue
+        low_exe = exe.lower()
+        is_match = False
+        if low_exe and root_prefix and low_exe.startswith(root_prefix):
+            is_match = True
+        elif low_exe and low_exe in target_exe_set:
+            is_match = True
+        elif low_name in ("antigravity.exe", "antigravity ide.exe", "agy.exe"):
+            is_match = True
+        elif low_name.startswith("language_server") and low_name.endswith(".exe"):
+            if not low_exe or "antigravity" in low_exe or ".gemini" in low_exe:
+                is_match = True
+
+        if is_match:
+            exe_path = Path(exe) if exe else None
+            matched.append({
+                "pid": pid,
+                "name": name,
+                "exe": exe_path,
+                "is_gui": bool(exe_path and _is_gui_app_exe(exe_path)),
+            })
+    return matched
+
+
+def stop_target_apps(
+    app_root: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> tuple[int, list[Path]]:
+    procs = _query_running_target_processes(app_root=app_root, extra_paths=extra_paths)
+    if not procs:
+        return 0, []
+
+    gui_exes = _dedup([p["exe"] for p in procs if p["is_gui"] and p["exe"] and p["exe"].is_file()])
+    seen_pids: set[int] = {p["pid"] for p in procs}
+
+    gui_pids = [p["pid"] for p in procs if p["is_gui"]]
+    for pid in gui_pids:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+
+    if gui_pids:
+        deadline = time.monotonic() + 3.5
+        while time.monotonic() < deadline:
+            rem = _query_running_target_processes(app_root=app_root, extra_paths=extra_paths)
+            if not rem:
+                time.sleep(0.3)
+                return len(seen_pids), gui_exes
+            time.sleep(0.35)
+
+    rem = _query_running_target_processes(app_root=app_root, extra_paths=extra_paths)
+    for p in rem:
+        seen_pids.add(p["pid"])
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(p["pid"])],
+                capture_output=True,
+                timeout=5,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        if not _query_running_target_processes(app_root=app_root, extra_paths=extra_paths):
+            break
+        time.sleep(0.3)
+    time.sleep(0.35)
+    return len(seen_pids), gui_exes
+
+
+def launch_target_apps(
+    exes: list[Path] | None = None,
+    app_root: Path | None = None,
+) -> list[Path]:
+    cfg_cmd = load_settings().get("restart_cmd", "")
+    to_launch: list[Path] = []
+    if cfg_cmd:
+        cp = _clean_path(cfg_cmd)
+        if cp.is_file():
+            to_launch = [cp]
+    if not to_launch and exes:
+        to_launch = _dedup([p for p in exes if p.is_file()])
+    if not to_launch:
+        to_launch = _discover_launch_executables(app_root=app_root)
+
+    launched: list[Path] = []
+    flags = (
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+    for exe in to_launch:
+        try:
+            subprocess.Popen(
+                [str(exe)],
+                cwd=str(exe.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=flags,
+                close_fds=True,
+            )
+            launched.append(exe)
+        except Exception as e:
+            print(f"  не удалось запустить {exe}: {e}")
+    return launched
+
+
+def find_unpatched_targets(
+    extra_paths: list[Path] | None = None,
+    app_root: Path | None = None,
+) -> tuple[list[Path], list[Path]]:
+    unpatched_bins: list[Path] = []
+    unpatched_jss: list[Path] = []
+    for p in find_bin_targets(extra_paths, app_root=app_root):
+        if not p.is_file():
+            continue
+        try:
+            n_old, _n_new = _count_bin_markers(p)
+            if n_old > 0:
+                unpatched_bins.append(p)
+        except OSError:
+            pass
+    for p in find_js_targets(extra_paths, app_root=app_root):
+        if not p.is_file():
+            continue
+        try:
+            data = p.read_bytes()
+            if not _is_js_patched(data) and JS_RE_AUTH.search(data):
+                unpatched_jss.append(p)
+        except OSError:
+            pass
+    return unpatched_bins, unpatched_jss
+
+
 # --- команды ---------------------------------------------------------------
 
-def cmd_status(extra_paths: list[Path] | None = None, no_dns: bool = False) -> int:
+def cmd_status(
+    extra_paths: list[Path] | None = None,
+    no_dns: bool = False,
+    app_root: Path | None = None,
+) -> int:
+    root = get_app_root(app_root)
+    if root is not None:
+        print(f"Корень программы: {root}\n")
     print("=== Клиентский гейт: патч ineligible -> inexigible ===")
-    for p in find_bin_targets(extra_paths):
+    bins = find_bin_targets(extra_paths, app_root=app_root)
+    if not bins:
+        print("  цели не найдены")
+    for p in bins:
         if not p.exists():
             print(f"  {p}\n      нет файла")
             continue
@@ -1044,7 +1462,10 @@ def cmd_status(extra_paths: list[Path] | None = None, no_dns: bool = False) -> i
               f"  -> {'ПРОПАТЧЕН' if ok else 'НЕ ПРОПАТЧЕН'}")
 
     print("\n=== IDE: JS-обработчик отказа ===")
-    for p in find_js_targets(extra_paths):
+    jss = find_js_targets(extra_paths, app_root=app_root)
+    if not jss:
+        print("  цели не найдены")
+    for p in jss:
         if not p.exists():
             print(f"  {p}\n      нет файла")
             continue
@@ -1065,22 +1486,63 @@ def cmd_status(extra_paths: list[Path] | None = None, no_dns: bool = False) -> i
     return 0
 
 
-def cmd_apply(skip_node: bool = False, extra_paths: list[Path] | None = None) -> int:
+def cmd_apply(
+    skip_node: bool = False,
+    extra_paths: list[Path] | None = None,
+    app_root: Path | None = None,
+    auto_restart: bool = False,
+    only_restart_if_running: bool = False,
+) -> int:
     ok = True
+    patched_any = False
+    running_exes: list[Path] = []
+    if auto_restart:
+        print("=== Остановка запущенных процессов ===")
+        stopped, running_exes = stop_target_apps(app_root=app_root, extra_paths=extra_paths)
+        if stopped:
+            print(f"  остановлено процессов: {stopped}")
+        else:
+            print("  запущенные процессы Antigravity не найдены")
+        print()
+
     print("=== Бинари ===")
-    for p in find_bin_targets(extra_paths):
+    bins = find_bin_targets(extra_paths, app_root=app_root)
+    if not bins:
+        print("  цели не найдены")
+    for p in bins:
         res = patch_binary(p)
         print(f"  {p}: {res}")
+        if res.startswith("пропатчено"):
+            patched_any = True
         if not res.startswith(("пропатчено", "уже пропатчен", "нет файла")):
             ok = False
+
     print("\n=== IDE JS ===")
-    for p in find_js_targets(extra_paths):
+    jss = find_js_targets(extra_paths, app_root=app_root)
+    if not jss:
+        print("  цели не найдены")
+    for p in jss:
         res = patch_js(p, skip_node=skip_node)
         print(f"  {p}: {res}")
+        if res.startswith("пропатчено"):
+            patched_any = True
         if not res.startswith(("пропатчено", "уже пропатчен", "нет файла")):
             ok = False
+
     print(f"\nБэкапы: {BACKUP_DIR}")
-    print("Перезапустите Antigravity / Antigravity IDE.")
+    if auto_restart:
+        should_launch = bool(running_exes) or (not only_restart_if_running and patched_any)
+        if should_launch:
+            launched = launch_target_apps(exes=running_exes or None, app_root=app_root)
+            if launched:
+                for exe in launched:
+                    print(f"Запущено: {exe}")
+            else:
+                print("Не найден исполняемый файл для автоматического запуска (укажите его в настройках).")
+        else:
+            print("Перезапуск не требуется (приложение не было запущено).")
+    else:
+        print("Перезапустите Antigravity / Antigravity IDE.")
     return 0 if ok else 1
 
 
@@ -1099,38 +1561,123 @@ def _matches_target(p: Path, filters: list[str]) -> bool:
     return False
 
 
-def list_revert_targets(extra_paths: list[Path] | None = None) -> list[tuple[str, Path, bool, bool]]:
+def list_revert_targets(
+    extra_paths: list[Path] | None = None,
+    app_root: Path | None = None,
+) -> list[tuple[str, Path, bool, bool]]:
     items: list[tuple[str, Path, bool, bool]] = []
-    for p in find_bin_targets(extra_paths):
+    for p in find_bin_targets(extra_paths, app_root=app_root):
         if p.exists() or backup_path(p).is_file():
             items.append(("bin", p, _is_bin_patched(p) if p.is_file() else False, backup_path(p).is_file()))
-    for p in find_js_targets(extra_paths):
+    for p in find_js_targets(extra_paths, app_root=app_root):
         if p.exists() or backup_path(p).is_file():
             items.append(("js", p, _is_js_file_patched(p) if p.is_file() else False, backup_path(p).is_file()))
     return items
 
 
-def cmd_revert(extra_paths: list[Path] | None = None, targets: list[str] | None = None) -> int:
+def cmd_revert(
+    extra_paths: list[Path] | None = None,
+    targets: list[str] | None = None,
+    app_root: Path | None = None,
+    auto_restart: bool = False,
+) -> int:
     ok = True
-    bins = find_bin_targets(extra_paths)
-    jss = find_js_targets(extra_paths)
+    bins = find_bin_targets(extra_paths, app_root=app_root)
+    jss = find_js_targets(extra_paths, app_root=app_root)
     if targets:
         bins = [p for p in bins if _matches_target(p, targets)]
         jss = [p for p in jss if _matches_target(p, targets)]
         if not bins and not jss:
             print(f"Цели для отката не найдены: {', '.join(targets)}")
             return 1
+
+    running_exes: list[Path] = []
+    if auto_restart:
+        print("=== Остановка запущенных процессов ===")
+        stopped, running_exes = stop_target_apps(app_root=app_root, extra_paths=extra_paths)
+        print(f"  остановлено процессов: {stopped}\n")
+
+    reverted_any = False
     for p in bins:
         res = revert_binary(p)
         print(f"  {p}: {res}")
+        if res == "откачено":
+            reverted_any = True
         if res.startswith("ОШИБКА"):
             ok = False
     for p in jss:
         res = revert_js(p)
         print(f"  {p}: {res}")
+        if res == "откачено":
+            reverted_any = True
         if res.startswith("ОШИБКА"):
             ok = False
+
+    if auto_restart and (running_exes or reverted_any):
+        launched = launch_target_apps(exes=running_exes or None, app_root=app_root)
+        for exe in launched:
+            print(f"Запущено: {exe}")
     return 0 if ok else 1
+
+
+def cmd_restart(
+    app_root: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> int:
+    print("=== Перезапуск Antigravity ===")
+    stopped, running_exes = stop_target_apps(app_root=app_root, extra_paths=extra_paths)
+    if stopped:
+        print(f"  остановлено процессов: {stopped}")
+    else:
+        print("  запущенные процессы не найдены, выполняю запуск...")
+    launched = launch_target_apps(exes=running_exes or None, app_root=app_root)
+    if launched:
+        for exe in launched:
+            print(f"  запущено: {exe}")
+        return 0
+    print("  ОШИБКА: не найден исполняемый файл Antigravity. Выберите корень программы или файл запуска в настройках.")
+    return 1
+
+
+def cmd_auto(
+    interval: int = 30,
+    skip_node: bool = False,
+    extra_paths: list[Path] | None = None,
+    app_root: Path | None = None,
+    auto_restart: bool = False,
+) -> int:
+    interval = max(5, int(interval))
+    root = get_app_root(app_root)
+    print(f"=== Режим автоматического патчинга (интервал: {interval} сек) ===")
+    if root is not None:
+        print(f"  корень программы: {root}")
+    print(f"  автоперезапуск: {'вкл' if auto_restart else 'выкл'}")
+    print("  нажмите Ctrl+C для остановки.\n")
+    last_failed_key: tuple[str, ...] | None = None
+    try:
+        while True:
+            ub, uj = find_unpatched_targets(extra_paths=extra_paths, app_root=app_root)
+            targets = ub + uj
+            if targets:
+                key = tuple(str(p) for p in targets)
+                if key != last_failed_key or auto_restart:
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{ts}] Обнаружены непропатченные цели ({len(targets)}): {', '.join(p.name for p in targets)}")
+                    rc = cmd_apply(
+                        skip_node=skip_node,
+                        extra_paths=extra_paths,
+                        app_root=app_root,
+                        auto_restart=auto_restart,
+                        only_restart_if_running=True,
+                    )
+                    last_failed_key = None if rc == 0 else key
+                    print()
+            else:
+                last_failed_key = None
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nАвтопатчинг остановлен.")
+        return 0
 
 
 def _verify_host(h: str) -> tuple[str, list[str], list[str], str | None]:
@@ -1422,8 +1969,9 @@ def run_gui() -> int:
         from PySide6.QtSvg import QSvgRenderer
         from PySide6.QtWidgets import (
             QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
-            QHBoxLayout, QInputDialog, QLabel, QMenu, QPlainTextEdit, QProgressBar,
-            QPushButton, QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget,
+            QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu,
+            QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+            QSystemTrayIcon, QVBoxLayout, QWidget,
         )
     except Exception:
         print("PySide6 не найден — используйте CLI-команды.")
@@ -1432,6 +1980,7 @@ def run_gui() -> int:
 
     _detach_console()
     app = QApplication.instance() or QApplication(sys.argv[:1])
+    settings = load_settings()
 
     def _make_svg_icon(color: str) -> QIcon:
         svg = (
@@ -1484,6 +2033,7 @@ def run_gui() -> int:
         log_chunk = Signal(int, str)
         task_state = Signal(int, bool, str)
         status_updated = Signal(str, str, str)
+        tray_notify = Signal(str, str)
 
     force_quit = False
     has_tray = QSystemTrayIcon.isSystemTrayAvailable()
@@ -1500,8 +2050,8 @@ def run_gui() -> int:
 
     win = _MainWindow()
     win.setWindowTitle("ag-unblock")
-    win.resize(720, 410)
-    win.setMinimumSize(620, 320)
+    win.resize(740, 420)
+    win.setMinimumSize(640, 340)
 
     root_layout = QVBoxLayout(win)
     root_layout.setContentsMargins(10, 10, 10, 10)
@@ -1521,6 +2071,9 @@ def run_gui() -> int:
     status_dot = QLabel("●")
     status_dot.setStyleSheet("color: #eab308;")
     bypass_lbl = QLabel("Обход: проверка...")
+    auto_badge = QLabel("")
+    auto_badge.setStyleSheet("color: #22c55e; font-weight: 600;")
+    auto_badge.hide()
     task_lbl = QLabel("")
     progress_bar = QProgressBar()
     progress_bar.setRange(0, 0)
@@ -1531,33 +2084,36 @@ def run_gui() -> int:
     resp_lbl = QLabel("Последний ответ: —")
     status_layout.addWidget(status_dot)
     status_layout.addWidget(bypass_lbl)
+    status_layout.addWidget(auto_badge)
     status_layout.addWidget(progress_bar)
     status_layout.addWidget(task_lbl)
     status_layout.addStretch(1)
     status_layout.addWidget(resp_lbl)
     root_layout.addLayout(status_layout)
 
-    skip_node_cb = QCheckBox("Без Node.js")
-    skip_node_cb.setChecked(False)
-    no_dns_cb = QCheckBox("Без DNS")
-    no_dns_cb.setChecked(False)
-
     action_buttons: list[QPushButton] = []
     bridge = _TaskBridge()
     closing = False
     task_lock = threading.Lock()
     poll_lock = threading.Lock()
+    auto_lock = threading.Lock()
     is_poll_busy = False
+    is_auto_busy = False
     is_mutating = False
     task_gen = 0
+    last_auto_fail_key: tuple[str, ...] | None = None
+    current_theme_qss = ""
+    current_is_dark = False
 
     tray = QSystemTrayIcon(win)
     tray.setToolTip("ag-unblock")
     tray_menu = QMenu()
 
     def apply_theme() -> None:
+        nonlocal current_theme_qss, current_is_dark
         scheme = QGuiApplication.styleHints().colorScheme()
         is_dark = scheme == Qt.ColorScheme.Dark
+        current_is_dark = is_dark
         _set_win_dark_titlebar(int(win.winId()), is_dark)
 
         icon = _make_svg_icon("#ffffff" if is_dark else "#000000")
@@ -1571,6 +2127,7 @@ def run_gui() -> int:
             btn_hover = "#3a3a3a"
             border = "#3d3d3d"
             text = "#ffffff"
+            muted = "#a1a1aa"
         else:
             bg = "#f3f3f3"
             surface = "#ffffff"
@@ -1578,6 +2135,7 @@ def run_gui() -> int:
             btn_hover = "#e6e6e6"
             border = "#cccccc"
             text = "#000000"
+            muted = "#52525b"
 
         tray_menu.setStyleSheet(f"""
             QMenu {{
@@ -1594,12 +2152,35 @@ def run_gui() -> int:
             }}
         """)
 
-        win.setStyleSheet(f"""
-            QWidget {{
+        current_theme_qss = f"""
+            QWidget, QDialog {{
                 background-color: {bg};
                 color: {text};
                 font-family: "Segoe UI";
                 font-size: 9pt;
+            }}
+            QGroupBox {{
+                border: 1px solid {border};
+                border-radius: 5px;
+                margin-top: 8px;
+                padding: 10px 8px 8px 8px;
+                font-weight: 600;
+            }}
+            QGroupBox::title {{
+                subcontrol-origin: margin;
+                left: 8px;
+                padding: 0 4px;
+            }}
+            QLineEdit, QSpinBox {{
+                background-color: {surface};
+                color: {text};
+                border: 1px solid {border};
+                border-radius: 4px;
+                padding: 4px 6px;
+            }}
+            QLabel#mutedLbl {{
+                color: {muted};
+                font-weight: normal;
             }}
             QPushButton {{
                 background-color: {btn_bg};
@@ -1625,6 +2206,7 @@ def run_gui() -> int:
             QCheckBox {{
                 color: {text};
                 spacing: 5px;
+                font-weight: normal;
             }}
             QPlainTextEdit {{
                 background-color: {surface};
@@ -1633,7 +2215,8 @@ def run_gui() -> int:
                 border-radius: 4px;
                 padding: 6px;
             }}
-        """)
+        """
+        win.setStyleSheet(current_theme_qss)
 
     class _SignalStream:
         def __init__(self, gen: int):
@@ -1678,12 +2261,20 @@ def run_gui() -> int:
         status_dot.setStyleSheet(f"color: {dot_color};")
         bypass_lbl.setText(bypass_text)
         resp_lbl.setText(last_resp_text)
-        tray.setToolTip(f"ag-unblock — {bypass_text} | {last_resp_text}")
+        auto_part = " | Автопатчинг: ВКЛ" if settings["auto_patch"] else ""
+        tray.setToolTip(f"ag-unblock — {bypass_text} | {last_resp_text}{auto_part}")
+
+    def on_tray_notify(title: str, message: str) -> None:
+        if closing or not has_tray:
+            return
+        if not win.isVisible():
+            tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 4000)
 
     bridge.log_clear.connect(on_log_clear)
     bridge.log_chunk.connect(on_log_chunk)
     bridge.task_state.connect(on_task_state)
     bridge.status_updated.connect(on_status_updated)
+    bridge.tray_notify.connect(on_tray_notify)
 
     def run_task(fn, title: str = "Выполнение...", mutating: bool = False) -> None:
         nonlocal task_gen, is_mutating
@@ -1724,7 +2315,7 @@ def run_gui() -> int:
             if not closing:
                 bridge.task_state.emit(my_gen, False, "Готово")
                 try:
-                    state, bypass_text, last_resp_text = _bypass_summary(no_dns=no_dns_cb.isChecked())
+                    state, bypass_text, last_resp_text = _bypass_summary(no_dns=settings["no_dns"])
                     if not closing:
                         bridge.status_updated.emit(state, bypass_text, last_resp_text)
                 except Exception:
@@ -1744,7 +2335,7 @@ def run_gui() -> int:
         def worker() -> None:
             nonlocal is_poll_busy
             try:
-                state, bypass_text, last_resp_text = _bypass_summary(no_dns=no_dns_cb.isChecked())
+                state, bypass_text, last_resp_text = _bypass_summary(no_dns=settings["no_dns"])
                 if not closing:
                     bridge.status_updated.emit(state, bypass_text, last_resp_text)
             except Exception:
@@ -1755,6 +2346,76 @@ def run_gui() -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    auto_timer = QTimer(win)
+
+    def sync_auto_patch_ui() -> None:
+        if settings["auto_patch"]:
+            auto_badge.setText(f"• Автопатчинг ({settings['auto_patch_interval']}с)")
+            auto_badge.show()
+            auto_timer.setInterval(settings["auto_patch_interval"] * 1000)
+            if not auto_timer.isActive():
+                auto_timer.start()
+        else:
+            auto_badge.hide()
+            auto_timer.stop()
+        act_auto_patch.blockSignals(True)
+        act_auto_patch.setChecked(settings["auto_patch"])
+        act_auto_patch.blockSignals(False)
+
+    def check_auto_patch() -> None:
+        nonlocal is_auto_busy, last_auto_fail_key
+        if closing or not settings["auto_patch"]:
+            return
+        with task_lock:
+            if is_mutating:
+                return
+        with auto_lock:
+            if is_auto_busy:
+                return
+            is_auto_busy = True
+
+        def worker() -> None:
+            nonlocal is_auto_busy, last_auto_fail_key
+            try:
+                ub, uj = find_unpatched_targets()
+                targets = ub + uj
+                if not targets:
+                    last_auto_fail_key = None
+                    return
+                key = tuple(str(p) for p in targets)
+                if key == last_auto_fail_key and not settings["auto_restart"]:
+                    return
+
+                def _do_auto() -> None:
+                    nonlocal last_auto_fail_key
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{ts}] Автопатчинг: обнаружены непропатченные цели ({len(targets)})...\n")
+                    rc = cmd_apply(
+                        skip_node=settings["skip_node"],
+                        auto_restart=settings["auto_restart"],
+                        only_restart_if_running=True,
+                    )
+                    last_auto_fail_key = None if rc == 0 else key
+                    if rc == 0:
+                        bridge.tray_notify.emit(
+                            "ag-unblock — Автопатчинг",
+                            f"Обновлено целей: {len(targets)}",
+                        )
+                    else:
+                        bridge.tray_notify.emit(
+                            "ag-unblock — Автопатчинг",
+                            "Не удалось пропатчить (возможно, файл занят — включите автоперезапуск).",
+                        )
+
+                run_task(_do_auto, title="Автопатчинг...", mutating=True)
+            finally:
+                with auto_lock:
+                    is_auto_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    auto_timer.timeout.connect(check_auto_patch)
+
     def open_revert_dialog() -> None:
         items = list_revert_targets()
         if not items:
@@ -1763,6 +2424,8 @@ def run_gui() -> int:
         dlg = QDialog(win)
         dlg.setWindowTitle("Выборочный откат")
         dlg.resize(560, 320)
+        dlg.setStyleSheet(current_theme_qss)
+        _set_win_dark_titlebar(int(dlg.winId()), current_is_dark)
         v = QVBoxLayout(dlg)
         v.addWidget(QLabel("Выберите файлы для отката к оригиналу из backup/:"))
         scroll = QScrollArea(dlg)
@@ -1772,11 +2435,7 @@ def run_gui() -> int:
         box_layout.setSpacing(4)
         cbs: list[tuple[QCheckBox, Path]] = []
         for kind, p, patched, has_bak in items:
-            state_parts = []
-            if patched:
-                state_parts.append("пропатчен")
-            else:
-                state_parts.append("не пропатчен")
+            state_parts = ["пропатчен" if patched else "не пропатчен"]
             state_parts.append("бэкап есть" if has_bak else "нет бэкапа")
             cb = QCheckBox(f"[{kind}] {p.name} — {', '.join(state_parts)}\n    {p}")
             cb.setChecked(patched and has_bak)
@@ -1809,42 +2468,219 @@ def run_gui() -> int:
         if dlg.exec() == QDialog.DialogCode.Accepted:
             selected = [str(p) for cb, p in cbs if cb.isChecked()]
             if selected:
-                run_task(lambda: cmd_revert(targets=selected), title="Откат выбранного...", mutating=True)
+                run_task(
+                    lambda: cmd_revert(targets=selected, auto_restart=settings["auto_restart"]),
+                    title="Откат выбранного...",
+                    mutating=True,
+                )
 
-    def add_folder() -> None:
-        d = QFileDialog.getExistingDirectory(win, "Выберите папку установки Antigravity / IDE")
-        if d:
-            msg = save_custom_path(d)
-            run_task(lambda: (print(msg + "\n"), cmd_status(no_dns=no_dns_cb.isChecked())), title="Статус...")
+    def open_settings_dialog() -> None:
+        nonlocal last_auto_fail_key
+        dlg = QDialog(win)
+        dlg.setWindowTitle("Настройки — ag-unblock")
+        dlg.resize(580, 460)
+        dlg.setStyleSheet(current_theme_qss)
+        _set_win_dark_titlebar(int(dlg.winId()), current_is_dark)
 
-    def add_dns() -> None:
-        val, ok = QInputDialog.getText(
-            win,
-            "Добавить DNS-резолвер",
-            "DoH URL (https://...) или IP[:порт] (можно: Имя | адрес):",
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+
+        # --- Группа: Корень программы и пути ---
+        grp_paths = QGroupBox("Корень программы и дополнительные пути")
+        gp_lay = QVBoxLayout(grp_paths)
+        gp_lay.setSpacing(6)
+
+        gp_lay.addWidget(QLabel("Корень программы (поиск файлов для патчинга ведётся рекурсивно отсюда):"))
+        root_row = QHBoxLayout()
+        root_edit = QLineEdit(settings["app_root"])
+        root_edit.setPlaceholderText("Не задан — используется автопоиск")
+        btn_browse_root = QPushButton("Обзор...")
+        btn_clear_root = QPushButton("Сбросить")
+        root_row.addWidget(root_edit, 1)
+        root_row.addWidget(btn_browse_root)
+        root_row.addWidget(btn_clear_root)
+        gp_lay.addLayout(root_row)
+
+        root_info = QLabel("")
+        root_info.setObjectName("mutedLbl")
+        gp_lay.addWidget(root_info)
+
+        def update_root_info() -> None:
+            raw = root_edit.text().strip()
+            if not raw:
+                root_info.setText("Автопоиск по стандартным каталогам Windows.")
+                return
+            p = _clean_path(raw)
+            if not p.is_dir():
+                root_info.setText(f"Папка не найдена: {p}")
+                return
+            b, j = scan_program_root(p)
+            root_info.setText(f"Найдено в корне: бинарей — {len(b)}, JS — {len(j)}")
+
+        def browse_root() -> None:
+            start_dir = root_edit.text().strip() or ""
+            d = QFileDialog.getExistingDirectory(dlg, "Выберите корневую папку Antigravity / IDE", start_dir)
+            if d:
+                root_edit.setText(d)
+
+        root_edit.textChanged.connect(lambda _t: update_root_info())
+        btn_browse_root.clicked.connect(browse_root)
+        btn_clear_root.clicked.connect(lambda: root_edit.setText(""))
+        update_root_info()
+
+        extra_row = QHBoxLayout()
+        btn_add_extra_path = QPushButton("+ Доп. папка")
+        btn_add_dns = QPushButton("+ DNS-резолвер")
+        extra_info = QLabel("")
+        extra_info.setObjectName("mutedLbl")
+
+        def refresh_extra_info() -> None:
+            extra_info.setText(
+                f"Доп. папок: {len(load_saved_paths())}  |  Своих DNS: {len(load_custom_resolvers())}"
+            )
+
+        def on_add_extra_path() -> None:
+            d = QFileDialog.getExistingDirectory(dlg, "Выберите дополнительную папку Antigravity / IDE")
+            if d:
+                msg = save_custom_path(d)
+                extra_info.setText(msg)
+
+        def on_add_dns() -> None:
+            val, ok = QInputDialog.getText(
+                dlg,
+                "Добавить DNS-резолвер",
+                "DoH URL (https://...) или IP[:порт] (можно: Имя | адрес):",
+            )
+            if ok and val.strip():
+                msg = save_custom_resolver(val)
+                extra_info.setText(msg)
+
+        btn_add_extra_path.clicked.connect(on_add_extra_path)
+        btn_add_dns.clicked.connect(on_add_dns)
+        refresh_extra_info()
+        extra_row.addWidget(btn_add_extra_path)
+        extra_row.addWidget(btn_add_dns)
+        extra_row.addWidget(extra_info, 1)
+        gp_lay.addLayout(extra_row)
+        layout.addWidget(grp_paths)
+
+        # --- Группа: Автопатчинг и перезапуск ---
+        grp_auto = QGroupBox("Автопатчинг и перезапуск программы")
+        ga_lay = QVBoxLayout(grp_auto)
+        ga_lay.setSpacing(6)
+
+        auto_patch_cb = QCheckBox("Режим автоматического патчинга (следить за обновлениями и патчить)")
+        auto_patch_cb.setChecked(settings["auto_patch"])
+        ga_lay.addWidget(auto_patch_cb)
+
+        int_row = QHBoxLayout()
+        int_row.addWidget(QLabel("Интервал проверки:"))
+        interval_spin = QSpinBox()
+        interval_spin.setRange(5, 3600)
+        interval_spin.setSuffix(" сек")
+        interval_spin.setValue(settings["auto_patch_interval"])
+        interval_spin.setEnabled(settings["auto_patch"])
+        auto_patch_cb.toggled.connect(interval_spin.setEnabled)
+        int_row.addWidget(interval_spin)
+        int_row.addStretch(1)
+        ga_lay.addLayout(int_row)
+
+        auto_restart_cb = QCheckBox("Автоматически закрывать и перезапускать Antigravity при патчинге/откате")
+        auto_restart_cb.setChecked(settings["auto_restart"])
+        ga_lay.addWidget(auto_restart_cb)
+
+        ga_lay.addWidget(QLabel("Исполняемый файл для запуска (необязательно — определяется автоматически):"))
+        exe_row = QHBoxLayout()
+        restart_edit = QLineEdit(settings["restart_cmd"])
+        restart_edit.setPlaceholderText("Автоопределение из запущенного процесса или корня программы")
+        btn_browse_exe = QPushButton("Обзор...")
+        btn_clear_exe = QPushButton("Сбросить")
+
+        def browse_exe() -> None:
+            start_dir = root_edit.text().strip() or ""
+            f, _ = QFileDialog.getOpenFileName(
+                dlg, "Выберите исполняемый файл Antigravity", start_dir, "Программы (*.exe);;Все файлы (*.*)"
+            )
+            if f:
+                restart_edit.setText(f)
+
+        btn_browse_exe.clicked.connect(browse_exe)
+        btn_clear_exe.clicked.connect(lambda: restart_edit.setText(""))
+        exe_row.addWidget(restart_edit, 1)
+        exe_row.addWidget(btn_browse_exe)
+        exe_row.addWidget(btn_clear_exe)
+        ga_lay.addLayout(exe_row)
+        layout.addWidget(grp_auto)
+
+        # --- Группа: Общие параметры ---
+        grp_gen = QGroupBox("Общие параметры")
+        gg_lay = QVBoxLayout(grp_gen)
+        gg_lay.setSpacing(6)
+
+        skip_node_cb = QCheckBox("Без Node.js (пропустить проверку синтаксиса node --check)")
+        skip_node_cb.setChecked(settings["skip_node"])
+        no_dns_cb = QCheckBox("Без DNS (режим VPN / только локальный патч)")
+        no_dns_cb.setChecked(settings["no_dns"])
+        autostart_cb = QCheckBox("Автозапуск ag-unblock с Windows")
+        autostart_cb.setChecked(_is_autostart_enabled())
+        gg_lay.addWidget(skip_node_cb)
+        gg_lay.addWidget(no_dns_cb)
+        gg_lay.addWidget(autostart_cb)
+        layout.addWidget(grp_gen)
+
+        layout.addStretch(1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
-        if ok and val.strip():
-            msg = save_custom_resolver(val)
-            run_task(lambda rp: (print(msg + "\n"), cmd_dns_rotate(on_progress=rp)), title="Подбор DNS...")
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("Сохранить")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+        layout.addWidget(buttons)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            updated = save_settings({
+                "app_root": root_edit.text().strip(),
+                "skip_node": skip_node_cb.isChecked(),
+                "no_dns": no_dns_cb.isChecked(),
+                "auto_patch": auto_patch_cb.isChecked(),
+                "auto_patch_interval": interval_spin.value(),
+                "auto_restart": auto_restart_cb.isChecked(),
+                "restart_cmd": restart_edit.text().strip(),
+            })
+            settings.update(updated)
+            last_auto_fail_key = None
+
+            _set_autostart(autostart_cb.isChecked())
+            act_autostart.blockSignals(True)
+            act_autostart.setChecked(autostart_cb.isChecked())
+            act_autostart.blockSignals(False)
+
+            sync_auto_patch_ui()
+            run_task(lambda: cmd_status(no_dns=settings["no_dns"]), title="Проверка статуса...")
+            if settings["auto_patch"]:
+                QTimer.singleShot(800, check_auto_patch)
 
     for label, fn, is_primary, title, mutating in [
-        ("Статус", lambda: cmd_status(no_dns=no_dns_cb.isChecked()), False, "Проверка статуса...", False),
-        ("Применить", lambda: cmd_apply(skip_node=skip_node_cb.isChecked()), True, "Применение патчей...", True),
+        ("Статус", lambda: cmd_status(no_dns=settings["no_dns"]), False, "Проверка статуса...", False),
+        (
+            "Применить",
+            lambda: cmd_apply(skip_node=settings["skip_node"], auto_restart=settings["auto_restart"]),
+            True,
+            "Применение патчей...",
+            True,
+        ),
         ("Откатить", open_revert_dialog, False, "Откат...", True),
-        ("Сеть", lambda rp: cmd_verify(no_dns=no_dns_cb.isChecked(), on_progress=rp), False, "Проверка сети...", False),
+        ("Сеть", lambda rp: cmd_verify(no_dns=settings["no_dns"], on_progress=rp), False, "Проверка сети...", False),
         ("Подбор DNS", lambda rp: cmd_dns_rotate(on_progress=rp), False, "Подбор DNS...", False),
-        ("+ Папка", add_folder, False, "", False),
-        ("+ DNS", add_dns, False, "", False),
+        ("Перезапуск", lambda: cmd_restart(), False, "Перезапуск программы...", True),
     ]:
         btn = QPushButton(label)
         if is_primary:
             btn.setObjectName("primaryBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        if label == "+ Папка":
-            btn.clicked.connect(add_folder)
-        elif label == "+ DNS":
-            btn.clicked.connect(add_dns)
-        elif label == "Откатить":
+        if label == "Откатить":
             btn.clicked.connect(open_revert_dialog)
         else:
             btn.clicked.connect(lambda _checked=False, f=fn, t=title, m=mutating: run_task(f, title=t, mutating=m))
@@ -1852,9 +2688,11 @@ def run_gui() -> int:
         action_buttons.append(btn)
 
     bar_layout.addStretch(1)
-    bar_layout.addWidget(skip_node_cb)
-    bar_layout.addWidget(no_dns_cb)
-    no_dns_cb.toggled.connect(lambda _c: refresh_status_only())
+    settings_btn = QPushButton("Настройки")
+    settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    settings_btn.clicked.connect(open_settings_dialog)
+    bar_layout.addWidget(settings_btn)
+    action_buttons.append(settings_btn)
 
     def show_window() -> None:
         win.showNormal()
@@ -1865,27 +2703,54 @@ def run_gui() -> int:
         nonlocal force_quit, closing
         force_quit = True
         closing = True
+        auto_timer.stop()
         tray.hide()
         app.quit()
+
+    def on_tray_auto_patch_toggled(checked: bool) -> None:
+        nonlocal last_auto_fail_key
+        updated = save_settings({"auto_patch": checked})
+        settings.update(updated)
+        last_auto_fail_key = None
+        sync_auto_patch_ui()
+        if checked:
+            QTimer.singleShot(500, check_auto_patch)
 
     act_open = QAction("Открыть", tray_menu)
     act_open.triggered.connect(show_window)
     act_status = QAction("Статус", tray_menu)
-    act_status.triggered.connect(lambda: run_task(lambda: cmd_status(no_dns=no_dns_cb.isChecked()), title="Проверка статуса..."))
+    act_status.triggered.connect(lambda: run_task(lambda: cmd_status(no_dns=settings["no_dns"]), title="Проверка статуса..."))
     act_apply = QAction("Применить", tray_menu)
-    act_apply.triggered.connect(lambda: run_task(lambda: cmd_apply(skip_node=skip_node_cb.isChecked()), title="Применение патчей...", mutating=True))
+    act_apply.triggered.connect(
+        lambda: run_task(
+            lambda: cmd_apply(skip_node=settings["skip_node"], auto_restart=settings["auto_restart"]),
+            title="Применение патчей...",
+            mutating=True,
+        )
+    )
+    act_restart = QAction("Перезапустить программу", tray_menu)
+    act_restart.triggered.connect(lambda: run_task(lambda: cmd_restart(), title="Перезапуск программы...", mutating=True))
+    act_auto_patch = QAction("Автопатчинг", tray_menu)
+    act_auto_patch.setCheckable(True)
+    act_auto_patch.setChecked(settings["auto_patch"])
+    act_auto_patch.toggled.connect(on_tray_auto_patch_toggled)
     act_autostart = QAction("Автозапуск с Windows", tray_menu)
     act_autostart.setCheckable(True)
     act_autostart.setChecked(_is_autostart_enabled())
     act_autostart.toggled.connect(_set_autostart)
+    act_settings = QAction("Настройки...", tray_menu)
+    act_settings.triggered.connect(lambda: (show_window(), open_settings_dialog()))
     act_quit = QAction("Выход", tray_menu)
     act_quit.triggered.connect(quit_app)
 
     tray_menu.addAction(act_open)
     tray_menu.addAction(act_status)
     tray_menu.addAction(act_apply)
+    tray_menu.addAction(act_restart)
     tray_menu.addSeparator()
+    tray_menu.addAction(act_auto_patch)
     tray_menu.addAction(act_autostart)
+    tray_menu.addAction(act_settings)
     tray_menu.addSeparator()
     tray_menu.addAction(act_quit)
     tray.setContextMenu(tray_menu)
@@ -1910,12 +2775,14 @@ def run_gui() -> int:
         nonlocal closing
         closing = True
         poll_timer.stop()
+        auto_timer.stop()
         tray.hide()
 
     app.aboutToQuit.connect(on_about_to_quit)
     QGuiApplication.styleHints().colorSchemeChanged.connect(lambda _s: apply_theme())
 
     apply_theme()
+    sync_auto_patch_ui()
     if has_tray:
         tray.show()
     win.show()
@@ -1924,7 +2791,9 @@ def run_gui() -> int:
     sys.stdout, sys.stderr = stdout_proxy, stderr_proxy
     try:
         poll_timer.start()
-        QTimer.singleShot(50, lambda: run_task(lambda: cmd_status(no_dns=no_dns_cb.isChecked()), title="Проверка статуса..."))
+        QTimer.singleShot(50, lambda: run_task(lambda: cmd_status(no_dns=settings["no_dns"]), title="Проверка статуса..."))
+        if settings["auto_patch"]:
+            QTimer.singleShot(1500, check_auto_patch)
         return app.exec()
     finally:
         closing = True
@@ -1948,16 +2817,46 @@ def main() -> int:
         return run_gui()
     cmd = sys.argv[1]
     flags = set(sys.argv[2:])
+    cfg = load_settings()
     extra = [_clean_path(p) for p in _parse_flag_values(sys.argv[2:], "--path")]
     extra_dns = _parse_flag_values(sys.argv[2:], "--dns")
     targets = _parse_flag_values(sys.argv[2:], "--target")
-    no_dns = "--no-dns" in flags
+    roots = _parse_flag_values(sys.argv[2:], "--root")
+    app_root = _clean_path(roots[-1]) if roots else None
+    intervals = _parse_flag_values(sys.argv[2:], "--interval")
+    interval = int(intervals[-1]) if intervals and intervals[-1].isdigit() else cfg["auto_patch_interval"]
+    no_dns = "--no-dns" in flags or cfg["no_dns"]
+    skip_node = "--no-node" in flags or cfg["skip_node"]
+    auto_restart = "--restart" in flags or cfg["auto_restart"]
+
     if cmd == "status":
-        return cmd_status(extra, no_dns=no_dns)
+        return cmd_status(extra, no_dns=no_dns, app_root=app_root)
     if cmd == "apply":
-        return cmd_apply(skip_node="--no-node" in flags, extra_paths=extra)
+        return cmd_apply(
+            skip_node=skip_node,
+            extra_paths=extra,
+            app_root=app_root,
+            auto_restart=auto_restart,
+        )
     if cmd == "revert":
-        return cmd_revert(extra, targets=targets or None)
+        return cmd_revert(extra, targets=targets or None, app_root=app_root, auto_restart=auto_restart)
+    if cmd in ("auto", "watch"):
+        return cmd_auto(
+            interval=interval,
+            skip_node=skip_node,
+            extra_paths=extra,
+            app_root=app_root,
+            auto_restart=auto_restart,
+        )
+    if cmd == "restart":
+        return cmd_restart(app_root=app_root, extra_paths=extra)
+    if cmd == "set-root" and len(sys.argv) >= 3:
+        msg = set_app_root(sys.argv[2])
+        print(msg)
+        return 1 if msg.startswith("ошибка:") else 0
+    if cmd == "clear-root":
+        print(set_app_root(""))
+        return 0
     if cmd == "verify":
         return cmd_verify(no_dns=no_dns)
     if cmd in ("dns", "dns-rotate"):
